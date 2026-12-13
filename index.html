@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.2.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.3.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.2</span>
+            <span class="version-tag">v1.3</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -101,8 +101,8 @@
         <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕">
           <span>🖥️ 擷取 Chrome 分頁即時翻</span>
         </button>
-        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MP3/M4A/WAV），播放即即時翻譯">
-          <span>📁 讀取影音檔（即時翻）</span>
+        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MP3/M4A/WAV），支援超前同步預譯 0 延遲">
+          <span>📁 讀取影音檔（0 延遲同步）</span>
         </button>
         <input
           type="file"
@@ -152,7 +152,7 @@
             </div>
             <div class="capture-controls">
               <select id="liveEngineSelect" class="mini-select" title="選擇即時翻譯引擎">
-                <option value="vad">⚡ 分段超省（VAD 自動斷句）</option>
+                <option value="vad">⚡ 極速串流（動態 VAD・超省）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
               </select>
               <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊">
@@ -167,26 +167,28 @@
             </div>
           </div>
 
-          <!-- Local Video/Audio File Toolbar (Real-Time Live Translation + Optional Full Pre-Translate) -->
+          <!-- Local Video/Audio File Toolbar (Look-Ahead 0s Sync + Streaming Real-Time + Full Memory Pre-Translate) -->
           <div class="local-toolbar hidden" id="localMediaToolbar">
             <div class="capture-left">
               <span class="live-dot local-dot" id="localLiveDot"></span>
-              <span class="local-label" id="localModeLabel">影音檔即時翻譯就緒（按播放即開始）</span>
-              <div class="audio-meter" title="影音檔即時收音量">
+              <span class="local-label" id="localModeLabel">超前同步預譯就緒（0 延遲）</span>
+              <span class="buffer-badge hidden" id="localBufferBadge" title="超前預譯緩衝進度">預譯中...</span>
+              <div class="audio-meter" title="影音檔預聽／收音量">
                 <div class="audio-meter-fill" id="localAudioMeterFill"></div>
               </div>
             </div>
             <div class="capture-controls">
               <select id="localTranslateModeSelect" class="mini-select" title="選擇本機影音檔的翻譯方式">
-                <option value="realtime">🎙️ 邊播邊即時翻譯（免等待・不限大小）</option>
-                <option value="pretranslate">⚡ 後台預譯全片（時間軸精準預讀）</option>
+                <option value="lookahead">🚀 超前同步預譯（0 延遲・不限大小・推薦）</option>
+                <option value="realtime">🎙️ 邊播邊即時翻（極速串流）</option>
+                <option value="pretranslate">⚡ 整檔記憶體預譯（≤220MB）</option>
               </select>
-              <select id="localLiveEngineSelect" class="mini-select" title="選擇即時語音翻譯引擎">
-                <option value="vad">⚡ 分段超省（VAD 斷句）</option>
+              <select id="localLiveEngineSelect" class="mini-select hidden" title="選擇即時語音翻譯引擎">
+                <option value="vad">⚡ 極速串流（動態 VAD）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
               </select>
-              <button type="button" class="mini-btn active" id="localRealtimeToggleBtn" title="暫停或開啟本機影音檔即時翻譯">
-                🎙️ 即時翻譯：開
+              <button type="button" class="mini-btn active" id="localRealtimeToggleBtn" title="暫停或開啟本機影音檔翻譯">
+                🚀 超前預譯：開
               </button>
               <button type="button" class="mini-btn" id="localChangeFileBtn" title="開啟另一個影片或音訊檔案">
                 📂 換檔案
@@ -216,8 +218,8 @@
                 </div>
                 <div class="feature-card">
                   <div class="feature-icon">📁</div>
-                  <h3>3. 讀取本機影音檔即時翻</h3>
-                  <p>點上方「讀取影音檔」或直接拖曳 MP4 / MKV / MP3 / M4A / WAV 進來，按播放立刻邊聽邊翻出繁中字幕，也支援後台預譯！</p>
+                  <h3>3. 讀取本機影音檔 0 延遲同步</h3>
+                  <p>點上方「讀取影音檔」或直接拖曳 MP4 / MKV / MP3 / M4A / WAV 進來，自動啟動<strong>超前同步預譯</strong>，不限檔案大小都能精準對嘴！</p>
                 </div>
               </div>
             </div>
@@ -414,9 +416,10 @@
           <div class="field-group">
             <label for="settingsChunkSec">後台分段長度</label>
             <select id="settingsChunkSec">
-              <option value="90">90 秒（首段最快出現）</option>
-              <option value="120">120 秒（推薦・語意最連貫）</option>
-              <option value="180">180 秒（減少呼叫次數）</option>
+              <option value="30">30 秒（最快出字・時間軸最精準）</option>
+              <option value="45">45 秒（推薦・同步與連貫最佳平衡）</option>
+              <option value="90">90 秒（較少呼叫次數）</option>
+              <option value="120">120 秒（長片段）</option>
             </select>
           </div>
           <div class="field-group">
@@ -492,6 +495,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.2.0"></script>
+  <script type="module" src="./app.js?v=1.3.0"></script>
 </body>
 </html>

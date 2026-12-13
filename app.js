@@ -2,7 +2,7 @@
  * app.js — Main Controller for 影譯字幕 (AI Video Sub Player)
  */
 
-import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.2.0';
+import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.3.0';
 import {
   USD_TO_TWD,
   TARGET_LANGUAGES,
@@ -10,16 +10,17 @@ import {
   setUsageObserver,
   translateYouTubeSegment,
   translateAudioSegmentWithTimestamps,
-  translateLiveAudioUtterance,
+  translateLiveAudioUtteranceStream,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=1.2.0';
+} from './gemini-client.js?v=1.3.0';
 import {
   StreamAudioCapture,
+  LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=1.2.0';
-import { VideoLiveTranslator } from './live-ws.js?v=1.2.0';
+} from './audio-capture.js?v=1.3.0';
+import { VideoLiveTranslator } from './live-ws.js?v=1.3.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -59,7 +60,8 @@ const DEFAULT_SETTINGS = {
   liveModel: 'gemini-3.8-live',
   liveEngine: 'vad', // 'vad' | 'live'
   targetLang: 'zh-TW',
-  chunkSec: 120,
+  chunkSec: 45,
+  chunkSecMigratedV13: true,
   prefetchMode: 'ahead3', // 'ahead3' | 'full' | 'manual'
   glossary: '',
   showOriginal: true,
@@ -68,6 +70,9 @@ const DEFAULT_SETTINGS = {
   playbackRate: 1,
   transcriptCollapsed: false,
 };
+
+const MAX_PRETRANS_CONCURRENCY = 2;
+const LOCAL_MEMORY_DECODE_AUTO_CAP = 100 * 1024 * 1024; // <=100MB uses instant memory decode; >100MB uses Look-Ahead Scout
 
 // ============================================================================
 // App State
@@ -93,16 +98,25 @@ const state = {
   hlsInstance: null,
   localObjectUrl: '',
   localFile: null,
-  localTranslateMode: 'realtime', // 'realtime' | 'pretranslate'
+  localTranslateMode: 'lookahead', // 'lookahead' | 'realtime' | 'pretranslate'
+  localLookAheadEngine: 'none', // 'none' | 'memory' | 'scout'
   localRealtimeEnabled: true,
   localIsAudioOnly: false,
   decodedLocalAudio: null,
 
-  // Background pre-translation queue
+  // Look-Ahead Scout (for unlimited-size local video/audio 0s sync)
+  lookAheadScout: null,
+  lookAheadQueue: [],
+  lookAheadInFlight: 0,
+  lookAheadCoveredRanges: [], // sorted merged [{ start, end }]
+  lookAheadScoutSec: 0,
+  lookAheadLeadPaused: false,
+
+  // Background pre-translation queue (concurrent 2-worker pool)
   segments: [], // [{ index, start, end, status: 'pending'|'active'|'done'|'error' }]
   pretransPaused: false,
   pretransRunning: false,
-  pretransAbort: null,
+  pretransAborts: new Set(),
   sessionToken: 0,
   lastTranslatedContext: '',
 
@@ -113,6 +127,8 @@ const state = {
   captureStartMs: 0,
   liveInFlight: 0,
   liveQueue: [],
+  liveStreamSeq: 0,
+  liveLatestDisplayedSeq: 0,
   pendingCrop: null, // { x, y, w, h } normalized 0..1
   activeCrop: null,
   cropMode: false,
@@ -166,6 +182,7 @@ const dom = {
   localMediaToolbar: $('localMediaToolbar'),
   localLiveDot: $('localLiveDot'),
   localModeLabel: $('localModeLabel'),
+  localBufferBadge: $('localBufferBadge'),
   localAudioMeterFill: $('localAudioMeterFill'),
   localTranslateModeSelect: $('localTranslateModeSelect'),
   localLiveEngineSelect: $('localLiveEngineSelect'),
@@ -315,6 +332,15 @@ function loadSettings() {
   }
   state.settings = { ...DEFAULT_SETTINGS, ...saved };
 
+  // Migrate v1.2 default 120s chunk to v1.3 fast 45s short-chunk default once
+  if (!saved.chunkSecMigratedV13) {
+    if (Number(saved.chunkSec) === 120 || Number(saved.chunkSec) === 180) {
+      state.settings.chunkSec = 45;
+    }
+    state.settings.chunkSecMigratedV13 = true;
+    saveSettingsToStorage();
+  }
+
   // Auto-import Gemini API Key from sibling app `personal-translator-pwa` on same origin!
   if (!state.settings.apiKey) {
     try {
@@ -422,6 +448,9 @@ function setPlaybackRate(rate, { notify = true } = {}) {
       // ignore
     }
   }
+  if (state.lookAheadScout) {
+    state.lookAheadScout.setMainPlaybackRate(cleanRate);
+  }
   if (notify) {
     showSeekHud(`⚡ 播放速度 ${cleanRate.toFixed(1)}x`);
   }
@@ -450,6 +479,9 @@ function seekByDelta(deltaSec) {
     dom.nativeVideo.currentTime = next;
     if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
       state.audioCapture?.clearBuffers();
+      state.liveClient?.sendAudioStreamEnd();
+    } else if (state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+      handleLookAheadSeek(next);
     } else {
       prioritizeChunkForTime(next);
     }
@@ -713,6 +745,78 @@ function getCurrentPlayerTime() {
   return 0;
 }
 
+function addCoveredRange(start, end) {
+  const s = Math.max(0, Number(start) || 0);
+  const e = Math.max(s, Number(end) || 0);
+  if (e <= s) return;
+  const ranges = state.lookAheadCoveredRanges.concat([{ start: s, end: e }]);
+  ranges.sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const r of ranges) {
+    const prev = merged[merged.length - 1];
+    if (prev && r.start <= prev.end + 1.5) {
+      prev.end = Math.max(prev.end, r.end);
+    } else {
+      merged.push({ start: r.start, end: r.end });
+    }
+  }
+  state.lookAheadCoveredRanges = merged;
+}
+
+function isTimeCoveredByLookAhead(sec) {
+  const t = Math.max(0, Number(sec) || 0);
+  for (const r of state.lookAheadCoveredRanges) {
+    if (t >= r.start - 0.5 && t <= r.end + 0.5) return true;
+  }
+  return false;
+}
+
+function getCoveredContiguousUntil(fromSec) {
+  const t = Math.max(0, Number(fromSec) || 0);
+  for (const r of state.lookAheadCoveredRanges) {
+    if (t >= r.start - 1.0 && t <= r.end + 0.5) {
+      return r.end;
+    }
+  }
+  return t;
+}
+
+function updateLocalBufferBadge() {
+  if (!dom.localBufferBadge) return;
+  if (state.mode !== 'local' || state.localTranslateMode === 'realtime') {
+    dom.localBufferBadge.classList.add('hidden');
+    return;
+  }
+  const nowSec = getCurrentPlayerTime();
+  let coveredUntil = nowSec;
+  if (state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+    coveredUntil = getCoveredContiguousUntil(nowSec);
+  } else if (state.segments.length > 0) {
+    const curSeg = getSegmentAtTime(nowSec);
+    if (curSeg && curSeg.status === 'done') {
+      coveredUntil = curSeg.end;
+      for (let i = curSeg.index + 1; i < state.segments.length; i++) {
+        if (state.segments[i].status === 'done') coveredUntil = state.segments[i].end;
+        else break;
+      }
+    }
+  }
+
+  const lead = Math.max(0, Math.round(coveredUntil - nowSec));
+  dom.localBufferBadge.classList.remove('hidden');
+  if (lead >= 3) {
+    dom.localBufferBadge.classList.remove('buffering');
+    dom.localBufferBadge.textContent = `✅ 已同步至 ${formatTime(coveredUntil)}（領先 +${lead}s）`;
+  } else {
+    dom.localBufferBadge.classList.add('buffering');
+    const scoutHint =
+      state.localLookAheadEngine === 'scout' && state.lookAheadScoutSec > nowSec + 1
+        ? `（分身預聽 ${formatTime(state.lookAheadScoutSec)}）`
+        : '';
+    dom.localBufferBadge.textContent = `⏳ 正在超前預譯${scoutHint}...`;
+  }
+}
+
 function seekPlayerTo(seconds) {
   const target = Math.max(0, Number(seconds) || 0);
   if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
@@ -722,7 +826,11 @@ function seekPlayerTo(seconds) {
   } else if (state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls') {
     dom.nativeVideo.currentTime = target;
     dom.nativeVideo.play().catch(() => {});
-    prioritizeChunkForTime(target);
+    if (state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+      handleLookAheadSeek(target);
+    } else {
+      prioritizeChunkForTime(target);
+    }
   }
 }
 
@@ -770,6 +878,15 @@ function syncSubtitleLoop() {
   const adjusted = nowSec + state.subtitleOffsetSec;
   const idx = findCueIndexAtTime(adjusted);
   const isLocalRealtime = state.mode === 'local' && state.localTranslateMode === 'realtime';
+  const isLocalScout =
+    state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout';
+
+  if (isLocalScout && state.lookAheadScout) {
+    state.lookAheadScout.updateMainTime(nowSec);
+  }
+  if (state.mode === 'local' && !isLocalRealtime) {
+    updateLocalBufferBadge();
+  }
 
   if (idx !== state.activeCueIndex) {
     state.activeCueIndex = idx;
@@ -778,6 +895,16 @@ function syncSubtitleLoop() {
       dom.subZh.classList.remove('interim');
       dom.subZh.textContent = cue.translation;
       dom.subOrig.textContent = cue.original;
+    } else if (isLocalScout) {
+      if (isTimeCoveredByLookAhead(adjusted)) {
+        dom.subZh.classList.remove('interim');
+        dom.subZh.textContent = '';
+        dom.subOrig.textContent = '';
+      } else if (state.localRealtimeEnabled) {
+        dom.subZh.classList.add('interim');
+        dom.subZh.textContent = `⏳ 超前分身正在預譯 ${formatTime(nowSec)} 附近語音，數秒後即 0 延遲同步...`;
+        dom.subOrig.textContent = '（可稍微暫停 5 秒讓前段先緩衝，或繼續播放自動追上）';
+      }
     } else if (!isLocalRealtime) {
       const curSeg = getSegmentAtTime(nowSec);
       if (curSeg && curSeg.status === 'active') {
@@ -817,16 +944,19 @@ function syncSubtitleLoop() {
 // ============================================================================
 
 function initSegments(durationSec, cachedDoneIndices = [], statusMap = null) {
-  const chunkSec = Number(state.settings.chunkSec) || 120;
-  // If duration not yet known (e.g., before YT metadata), assume 6 chunks initially and grow/trim once known
-  const effectiveDur = durationSec > 0 ? durationSec : chunkSec * 6;
-  const count = Math.max(1, Math.ceil(effectiveDur / chunkSec));
+  const chunkSec = Number(state.settings.chunkSec) || 45;
+  // Fast warm-start: Segment 0 is 25s (or chunkSec if smaller) so first synced subtitles appear in ~3s!
+  const firstChunkSec = Math.min(25, chunkSec);
+  const effectiveDur = durationSec > 0 ? durationSec : firstChunkSec + chunkSec * 7;
   const doneSet = new Set(cachedDoneIndices);
 
   state.segments = [];
-  for (let i = 0; i < count; i++) {
-    const start = i * chunkSec;
-    const end = durationSec > 0 ? Math.min(durationSec, (i + 1) * chunkSec) : (i + 1) * chunkSec;
+  let cursor = 0;
+  let i = 0;
+  while (cursor < effectiveDur) {
+    const step = i === 0 ? firstChunkSec : chunkSec;
+    const start = cursor;
+    const end = durationSec > 0 ? Math.min(durationSec, start + step) : start + step;
     const preserved = statusMap ? statusMap.get(i) : null;
     state.segments.push({
       index: i,
@@ -834,6 +964,9 @@ function initSegments(durationSec, cachedDoneIndices = [], statusMap = null) {
       end,
       status: preserved || (doneSet.has(i) ? 'done' : 'pending'),
     });
+    cursor = end;
+    i++;
+    if (end <= start) break;
   }
   renderSegmentTrack();
 }
@@ -849,9 +982,13 @@ function rebuildSegmentsPreservingDone() {
 }
 
 function getSegmentAtTime(sec) {
-  const chunkSec = Number(state.settings.chunkSec) || 120;
-  const idx = Math.floor(Math.max(0, sec) / chunkSec);
-  return state.segments[idx] || null;
+  if (state.segments.length === 0) return null;
+  const t = Math.max(0, Number(sec) || 0);
+  for (let i = 0; i < state.segments.length; i++) {
+    const s = state.segments[i];
+    if (t >= s.start && t < s.end) return s;
+  }
+  return state.segments[state.segments.length - 1] || null;
 }
 
 function renderSegmentTrack() {
@@ -892,8 +1029,8 @@ function renderSegmentTrack() {
 
 function pickNextSegmentToTranslate(playheadSec) {
   if (state.segments.length === 0) return -1;
-  const chunkSec = Number(state.settings.chunkSec) || 120;
-  const curIdx = Math.min(state.segments.length - 1, Math.floor(Math.max(0, playheadSec) / chunkSec));
+  const curSeg = getSegmentAtTime(playheadSec);
+  const curIdx = curSeg ? curSeg.index : 0;
   const mode = state.settings.prefetchMode || 'ahead3';
 
   // Always prioritize current playhead chunk first!
@@ -904,7 +1041,8 @@ function pickNextSegmentToTranslate(playheadSec) {
     return -1;
   }
 
-  const maxAhead = mode === 'full' ? state.segments.length : curIdx + 4;
+  // With shorter 45s chunks, keep 4 segments ahead (~3 minutes buffered!)
+  const maxAhead = mode === 'full' ? state.segments.length : curIdx + 5;
   for (let i = curIdx + 1; i < Math.min(state.segments.length, maxAhead); i++) {
     if (state.segments[i].status === 'pending') return i;
   }
@@ -914,6 +1052,17 @@ function pickNextSegmentToTranslate(playheadSec) {
     }
   }
   return -1;
+}
+
+function abortAllPretransControllers() {
+  for (const ctrl of state.pretransAborts) {
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore
+    }
+  }
+  state.pretransAborts.clear();
 }
 
 function prioritizeChunkForTime(sec) {
@@ -942,56 +1091,40 @@ async function runPreTranslationLoop(token) {
   dom.pretransPauseBtn.classList.remove('hidden');
   dom.retransChunkBtn.classList.remove('hidden');
 
-  while (token === state.sessionToken && !state.pretransPaused) {
-    const playhead = getCurrentPlayerTime();
-    const nextIdx = pickNextSegmentToTranslate(playhead);
-    if (nextIdx === -1) {
-      const allDone = state.segments.every((s) => s.status === 'done');
-      if (allDone) {
-        dom.pretransStatusText.textContent = '✅ 全片雙語字幕預譯完成！可直接點擊右側時間軸跳轉';
-        setStatus('ready', `已翻譯 ${state.cues.length} 句雙語字幕`);
-      } else {
-        dom.pretransStatusText.textContent = '✅ 目前播放區段已預譯完成（繼續播放將自動往後預譯）';
-        setStatus('ready', `已預譯 ${state.segments.filter((s) => s.status === 'done').length}/${state.segments.length} 段`);
-      }
-      break;
+  const updateActiveProgressText = () => {
+    const activeSegs = state.segments.filter((s) => s.status === 'active');
+    if (activeSegs.length > 0) {
+      const labels = activeSegs.map((s) => `#${s.index + 1} (${formatTime(s.start)}–${formatTime(s.end)})`).join('、');
+      dom.pretransStatusText.textContent = `⚡ 並發預譯中：${labels}...`;
+      setStatus('working', `並發預譯中：${labels}`);
     }
+  };
 
-    const seg = state.segments[nextIdx];
-    seg.status = 'active';
-    renderSegmentTrack();
-    dom.pretransStatusText.textContent = `⏳ 正在後台翻譯第 ${nextIdx + 1} 段（${formatTime(seg.start)}–${formatTime(seg.end)}）...`;
-    setStatus('working', `後台翻譯中：${formatTime(seg.start)}–${formatTime(seg.end)}`);
+  let stopReasonFatal = false;
 
-    const controller = new AbortController();
-    state.pretransAbort = controller;
+  const worker = async () => {
+    while (token === state.sessionToken && !state.pretransPaused && !stopReasonFatal) {
+      const playhead = getCurrentPlayerTime();
+      const nextIdx = pickNextSegmentToTranslate(playhead);
+      if (nextIdx === -1) break;
 
-    try {
-      const overlapEnd = state.duration > 0 ? Math.min(state.duration, seg.end + 3) : seg.end + 3;
-      let result;
+      const seg = state.segments[nextIdx];
+      seg.status = 'active';
+      renderSegmentTrack();
+      updateActiveProgressText();
 
-      if (state.mode === 'youtube' && state.source?.canonicalUrl) {
-        result = await translateYouTubeSegment({
-          apiKey: state.settings.apiKey,
-          model: state.settings.model,
-          youtubeUrl: state.source.canonicalUrl,
-          startSec: seg.start,
-          endSec: overlapEnd,
-          targetLang: state.settings.targetLang,
-          glossary: state.settings.glossary,
-          previousContext: state.lastTranslatedContext,
-          signal: controller.signal,
-        });
-      } else if (state.mode === 'local' && state.decodedLocalAudio) {
-        const wavBase64 = sliceLocalAudioToWavBase64(state.decodedLocalAudio, seg.start, overlapEnd);
-        if (!wavBase64) {
-          result = { endOfVideo: true, cues: [] };
-        } else {
-          result = await translateAudioSegmentWithTimestamps({
+      const controller = new AbortController();
+      state.pretransAborts.add(controller);
+
+      try {
+        const overlapEnd = state.duration > 0 ? Math.min(state.duration, seg.end + 2) : seg.end + 2;
+        let result;
+
+        if (state.mode === 'youtube' && state.source?.canonicalUrl) {
+          result = await translateYouTubeSegment({
             apiKey: state.settings.apiKey,
             model: state.settings.model,
-            audioBase64: wavBase64,
-            mimeType: 'audio/wav',
+            youtubeUrl: state.source.canonicalUrl,
             startSec: seg.start,
             endSec: overlapEnd,
             targetLang: state.settings.targetLang,
@@ -999,62 +1132,108 @@ async function runPreTranslationLoop(token) {
             previousContext: state.lastTranslatedContext,
             signal: controller.signal,
           });
+        } else if (state.mode === 'local' && state.decodedLocalAudio) {
+          const wavBase64 = sliceLocalAudioToWavBase64(state.decodedLocalAudio, seg.start, overlapEnd);
+          if (wavBase64 === null) {
+            result = { endOfVideo: true, cues: [] };
+          } else if (wavBase64 === '') {
+            // Pure silence segment -> skip API call cleanly ($0)
+            result = { endOfVideo: false, detectedLanguage: '', cues: [] };
+          } else {
+            result = await translateAudioSegmentWithTimestamps({
+              apiKey: state.settings.apiKey,
+              model: state.settings.model,
+              audioBase64: wavBase64,
+              mimeType: 'audio/wav',
+              startSec: seg.start,
+              endSec: overlapEnd,
+              targetLang: state.settings.targetLang,
+              glossary: state.settings.glossary,
+              previousContext: state.lastTranslatedContext,
+              signal: controller.signal,
+            });
+          }
+        } else {
+          seg.status = 'pending';
+          break;
         }
-      } else {
-        break;
-      }
 
-      if (token !== state.sessionToken) break;
+        if (token !== state.sessionToken) break;
 
-      if (result.endOfVideo) {
-        // Trim remaining placeholder segments past actual video end
-        state.segments = state.segments.slice(0, nextIdx);
+        if (result.endOfVideo) {
+          state.segments = state.segments.slice(0, nextIdx);
+          renderSegmentTrack();
+          break;
+        }
+
+        if (result.detectedLanguage) {
+          updateLangBadge(result.detectedLanguage);
+        }
+
+        if (state.segments[nextIdx]) {
+          state.segments[nextIdx].status = 'done';
+        }
+        mergeCuesIntoState(result.cues, seg.start, seg.end);
+        addCoveredRange(seg.start, seg.end);
         renderSegmentTrack();
-        break;
-      }
+        updateLocalBufferBadge();
 
-      if (result.detectedLanguage) {
-        updateLangBadge(result.detectedLanguage);
-      }
-
-      if (state.segments[nextIdx]) {
-        state.segments[nextIdx].status = 'done';
-      }
-      mergeCuesIntoState(result.cues, seg.start, seg.end);
-      renderSegmentTrack();
-
-      // Immediately refresh current subtitle display
-      state.activeCueIndex = -1;
-      syncSubtitleLoop();
-    } catch (err) {
-      if (err.name === 'AbortError' || token !== state.sessionToken) {
-        if (state.segments[nextIdx] && state.segments[nextIdx].status === 'active') {
-          state.segments[nextIdx].status = 'pending';
+        // Immediately refresh current subtitle display
+        state.activeCueIndex = -1;
+        syncSubtitleLoop();
+      } catch (err) {
+        if (err.name === 'AbortError' || token !== state.sessionToken) {
+          if (state.segments[nextIdx] && state.segments[nextIdx].status === 'active') {
+            state.segments[nextIdx].status = 'pending';
+          }
+          renderSegmentTrack();
+          break;
+        }
+        if (state.segments[nextIdx]) {
+          state.segments[nextIdx].status = 'error';
         }
         renderSegmentTrack();
-        break;
-      }
-      if (state.segments[nextIdx]) {
-        state.segments[nextIdx].status = 'error';
-      }
-      renderSegmentTrack();
-      const msg = redactSecrets(err.message || '翻譯失敗');
-      dom.pretransStatusText.textContent = `⚠️ 第 ${nextIdx + 1} 段翻譯失敗：${msg}`;
-      setStatus('error', '部分段落翻譯失敗，點擊紅色段落可重試');
-      showToast(`第 ${nextIdx + 1} 段翻譯失敗：${msg}`, 5000);
+        const msg = redactSecrets(err.message || '翻譯失敗');
+        dom.pretransStatusText.textContent = `⚠️ 第 ${nextIdx + 1} 段翻譯失敗：${msg}`;
+        setStatus('error', '部分段落翻譯失敗，點擊紅色段落可重試');
+        showToast(`第 ${nextIdx + 1} 段翻譯失敗：${msg}`, 5000);
 
-      // Stop loop on auth/quota error so we don't burn requests
-      if (err.status === 401 || err.status === 403 || err.status === 429) {
-        state.pretransPaused = true;
-        updatePauseButtonUI();
-        break;
+        if (err.status === 401 || err.status === 403 || err.status === 429) {
+          stopReasonFatal = true;
+          state.pretransPaused = true;
+          abortAllPretransControllers();
+          updatePauseButtonUI();
+          break;
+        }
+      } finally {
+        state.pretransAborts.delete(controller);
       }
-    } finally {
-      state.pretransAbort = null;
     }
-  }
+  };
 
-  state.pretransRunning = false;
+  try {
+    const workerCount = state.settings.prefetchMode === 'manual' ? 1 : MAX_PRETRANS_CONCURRENCY;
+    const workers = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+
+    if (token === state.sessionToken && !state.pretransPaused && !stopReasonFatal) {
+      const allDone = state.segments.length > 0 && state.segments.every((s) => s.status === 'done');
+      if (allDone) {
+        dom.pretransStatusText.textContent = '✅ 全片雙語字幕預譯完成！0 延遲精準同步，點擊時間軸即跳轉';
+        setStatus('ready', `已預譯全片 ${state.cues.length} 句雙語字幕`);
+      } else if (state.segments.length > 0) {
+        const doneCount = state.segments.filter((s) => s.status === 'done').length;
+        dom.pretransStatusText.textContent = '✅ 目前區段已預譯完成（繼續播放將自動往後並發預譯）';
+        setStatus('ready', `已預譯 ${doneCount}/${state.segments.length} 段（0 延遲同步中）`);
+      }
+      updateLocalBufferBadge();
+    }
+  } finally {
+    state.pretransRunning = false;
+  }
 }
 
 function updatePauseButtonUI() {
@@ -1068,14 +1247,12 @@ function updatePauseButtonUI() {
 
 function resetCurrentSession() {
   state.sessionToken += 1;
-  if (state.pretransAbort) {
-    state.pretransAbort.abort();
-    state.pretransAbort = null;
-  }
+  abortAllPretransControllers();
   state.pretransRunning = false;
   state.pretransPaused = false;
   updatePauseButtonUI();
 
+  stopLocalLookAheadPipeline();
   stopTabCaptureInternal();
 
   if (state.hlsInstance) {
@@ -1094,6 +1271,12 @@ function resetCurrentSession() {
   state.localFile = null;
   state.localIsAudioOnly = false;
   state.decodedLocalAudio = null;
+  state.localLookAheadEngine = 'none';
+  state.lookAheadCoveredRanges = [];
+  state.lookAheadScoutSec = 0;
+  state.lookAheadLeadPaused = false;
+  state.liveStreamSeq = 0;
+  state.liveLatestDisplayedSeq = 0;
 
   if (state.ytPlayer && state.ytReady) {
     try {
@@ -1119,6 +1302,7 @@ function resetCurrentSession() {
   dom.webpageFallback.classList.add('hidden');
   dom.captureToolbar.classList.add('hidden');
   dom.localMediaToolbar.classList.add('hidden');
+  dom.localBufferBadge.classList.add('hidden');
   dom.localAudioMeterFill.style.width = '0%';
   dom.pretransBarWrap.classList.add('hidden');
   dom.pretransPauseBtn.classList.add('hidden');
@@ -1348,29 +1532,279 @@ function updateLocalAudioStageUI(isAudioOnly) {
 }
 
 function updateLocalToolbarUI() {
-  const isRealtime = state.localTranslateMode === 'realtime';
-  dom.localTranslateModeSelect.value = state.localTranslateMode;
+  const mode = state.localTranslateMode;
+  const isRealtime = mode === 'realtime';
+  const isLookAhead = mode === 'lookahead';
+
+  dom.localTranslateModeSelect.value = mode;
   dom.localLiveEngineSelect.value = state.settings.liveEngine || 'vad';
   dom.localLiveEngineSelect.classList.toggle('hidden', !isRealtime);
-  dom.localRealtimeToggleBtn.classList.toggle('hidden', !isRealtime);
+  dom.localRealtimeToggleBtn.classList.toggle('hidden', mode === 'pretranslate');
   dom.localRealtimeToggleBtn.classList.toggle('active', state.localRealtimeEnabled);
-  dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '🎙️ 即時翻譯：開' : '⏸ 即時翻譯：關';
+
+  if (isLookAhead) {
+    dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '🚀 超前預譯：開' : '⏸ 超前預譯：關';
+  } else {
+    dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '🎙️ 即時翻譯：開' : '⏸ 即時翻譯：關';
+  }
 
   const isPlaying = !dom.nativeVideo.paused && !dom.nativeVideo.ended;
-  if (!isRealtime) {
+  if (mode === 'pretranslate') {
     dom.localLiveDot.classList.toggle('paused', state.pretransPaused);
-    dom.localModeLabel.textContent = '影音檔後台預譯模式';
+    dom.localModeLabel.textContent = '整檔記憶體並發預譯（0 延遲）';
+  } else if (isLookAhead) {
+    if (!state.localRealtimeEnabled) {
+      dom.localLiveDot.classList.add('paused');
+      dom.localModeLabel.textContent = '超前預譯已暫停（已譯段落仍 0 延遲同步）';
+    } else if (state.localLookAheadEngine === 'memory') {
+      dom.localLiveDot.classList.toggle('paused', state.pretransPaused);
+      dom.localModeLabel.textContent = '🚀 超前同步預譯（快速音軌並發）';
+    } else if (state.localLookAheadEngine === 'scout') {
+      dom.localLiveDot.classList.toggle('paused', state.lookAheadLeadPaused && !isPlaying);
+      dom.localModeLabel.textContent = state.lookAheadLeadPaused
+        ? '🚀 超前緩衝充足（0 延遲對嘴同步）'
+        : '🚀 隱藏分身超前預聽中（0 延遲同步）';
+    } else {
+      dom.localLiveDot.classList.add('paused');
+      dom.localModeLabel.textContent = '超前同步預譯就緒（0 延遲）';
+    }
   } else if (!state.localRealtimeEnabled) {
     dom.localLiveDot.classList.add('paused');
     dom.localModeLabel.textContent = '即時翻譯已暫停';
   } else if (isPlaying) {
     dom.localLiveDot.classList.remove('paused');
     dom.localModeLabel.textContent =
-      state.settings.liveEngine === 'live' ? '🚀 3.8 Live 即時同傳中' : '🎙️ 影音檔即時聽譯中';
+      state.settings.liveEngine === 'live' ? '🚀 3.8 Live 極速同傳中' : '⚡ 影音檔極速串流聽譯中';
   } else {
     dom.localLiveDot.classList.add('paused');
-    dom.localModeLabel.textContent = '影音檔即時翻譯就緒（按播放即開始）';
+    dom.localModeLabel.textContent = '即時串流就緒（按播放即開始）';
   }
+  updateLocalBufferBadge();
+}
+
+function stopLocalLookAheadPipeline() {
+  state.lookAheadQueue = [];
+  if (state.lookAheadScout) {
+    state.lookAheadScout.stop();
+    state.lookAheadScout = null;
+  }
+  state.lookAheadScoutSec = 0;
+  state.lookAheadLeadPaused = false;
+  if (state.localLookAheadEngine === 'scout') {
+    state.localLookAheadEngine = 'none';
+  }
+  dom.localAudioMeterFill.style.width = '0%';
+}
+
+function handleLookAheadSeek(targetSec) {
+  if (state.mode !== 'local' || state.localTranslateMode !== 'lookahead' || state.localLookAheadEngine !== 'scout') {
+    return;
+  }
+  if (!state.lookAheadScout || !state.localRealtimeEnabled) return;
+
+  const target = Math.max(0, Number(targetSec) || 0);
+  const coveredUntil = getCoveredContiguousUntil(target);
+  const leadFromTarget = coveredUntil - target;
+  // If user jumped to an untranslated region OR further ahead than scout is currently scanning, re-aim scout immediately!
+  const scoutNear = state.lookAheadScoutSec >= target - 1 && state.lookAheadScoutSec <= target + 55;
+  if (leadFromTarget < 12 && !scoutNear) {
+    state.lookAheadQueue = [];
+    state.lookAheadScout.jumpTo(target).catch(() => {});
+    updateLocalBufferBadge();
+  }
+}
+
+async function startLocalScoutPipeline(startSec = null) {
+  if (state.mode !== 'local' || !state.localObjectUrl) return;
+  if (!state.settings.apiKey) {
+    dom.apiKeyBanner.classList.remove('hidden');
+    return;
+  }
+
+  stopLocalRealtimePipeline();
+  stopLocalLookAheadPipeline();
+  abortAllPretransControllers();
+  state.pretransRunning = false;
+  state.localLookAheadEngine = 'scout';
+  dom.pretransBarWrap.classList.add('hidden');
+  dom.pretransPauseBtn.classList.add('hidden');
+  dom.retransChunkBtn.classList.add('hidden');
+
+  const curTime = typeof startSec === 'number' ? startSec : Number(dom.nativeVideo.currentTime) || 0;
+  const startPoint = Math.max(curTime, getCoveredContiguousUntil(curTime));
+  const myToken = state.sessionToken;
+
+  const scout = new LocalLookAheadScout({
+    firstSliceMediaSec: 9,
+    sliceMediaSec: 16,
+    overlapMediaSec: 1.2,
+    maxLeadSec: 50,
+    resumeLeadSec: 32,
+    onLevel: (lvl) => {
+      dom.localAudioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
+    },
+    onProgress: (info) => {
+      if (myToken !== state.sessionToken) return;
+      state.lookAheadScoutSec = info.scoutSec;
+      state.lookAheadLeadPaused = info.leadPaused;
+      updateLocalToolbarUI();
+    },
+    onSlice: (slice) => {
+      if (myToken !== state.sessionToken || state.mode !== 'local' || state.localTranslateMode !== 'lookahead') return;
+      if (slice.isSilent) {
+        addCoveredRange(slice.mediaStartSec, slice.mediaEndSec);
+        updateLocalBufferBadge();
+        return;
+      }
+      if (state.lookAheadQueue.length >= 6) {
+        state.lookAheadQueue.shift();
+      }
+      state.lookAheadQueue.push(slice);
+      drainLookAheadQueue(myToken);
+    },
+  });
+
+  state.lookAheadScout = scout;
+  updateLocalToolbarUI();
+  setStatus('working', '🚀 隱藏超前分身啟動中（領先 15～50 秒預譯，達成 0 延遲同步）...');
+
+  try {
+    await scout.start(state.localObjectUrl, startPoint, {
+      mainRate: Number(state.settings.playbackRate) || 1,
+    });
+    if (myToken !== state.sessionToken) {
+      scout.stop();
+      return;
+    }
+    if (!state.localRealtimeEnabled) {
+      scout.setUserPaused(true);
+    }
+    setStatus('ready', '🚀 超前同步預譯進行中（不限檔案大小・0 延遲對嘴同步）');
+    updateLocalToolbarUI();
+  } catch (err) {
+    if (myToken !== state.sessionToken) return;
+    showToast(`超前分身啟動失敗（${err.message}），自動切換為極速串流即時模式`, 5000);
+    state.localTranslateMode = 'realtime';
+    state.localLookAheadEngine = 'none';
+    updateLocalToolbarUI();
+    if (!dom.nativeVideo.paused) {
+      await startLocalMediaRealtimePipeline();
+    }
+  }
+}
+
+async function drainLookAheadQueue(token) {
+  if (
+    token !== state.sessionToken ||
+    state.mode !== 'local' ||
+    state.localTranslateMode !== 'lookahead' ||
+    state.localLookAheadEngine !== 'scout' ||
+    !state.localRealtimeEnabled
+  ) {
+    return;
+  }
+  if (state.lookAheadInFlight >= MAX_PRETRANS_CONCURRENCY || state.lookAheadQueue.length === 0) return;
+
+  const slice = state.lookAheadQueue.shift();
+  state.lookAheadInFlight += 1;
+
+  try {
+    const res = await translateAudioSegmentWithTimestamps({
+      apiKey: state.settings.apiKey,
+      model: state.settings.model,
+      audioBase64: slice.base64,
+      mimeType: slice.mimeType,
+      startSec: slice.mediaStartSec,
+      endSec: slice.mediaEndSec,
+      audioDurationSec: slice.wavDurationSec,
+      targetLang: state.settings.targetLang,
+      glossary: state.settings.glossary,
+      previousContext: state.lastTranslatedContext,
+    });
+    if (token !== state.sessionToken || state.mode !== 'local') return;
+    if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
+    mergeCuesIntoState(res.cues, slice.mediaStartSec, slice.mediaEndSec);
+    addCoveredRange(slice.mediaStartSec, slice.mediaEndSec);
+    state.activeCueIndex = -1;
+    syncSubtitleLoop();
+    updateLocalBufferBadge();
+  } catch (err) {
+    if (token === state.sessionToken && state.mode === 'local') {
+      const msg = redactSecrets(err.message || '超前預譯失敗');
+      setStatus('error', `超前預譯錯誤：${msg}`);
+      if (err.status === 401 || err.status === 403 || err.status === 429) {
+        state.localRealtimeEnabled = false;
+        state.lookAheadScout?.setUserPaused(true);
+        showToast(`API 錯誤已暫停超前預譯：${msg}`, 5000);
+        updateLocalToolbarUI();
+      }
+    }
+  } finally {
+    state.lookAheadInFlight -= 1;
+    drainLookAheadQueue(token);
+  }
+}
+
+async function startLocalLookAheadPipeline() {
+  if (state.mode !== 'local' || !state.localFile) return;
+  if (!state.settings.apiKey) {
+    setStatus('error', '檔案已載入・請先設定 Gemini API Key 即可開始 0 延遲同步翻譯');
+    dom.subZh.classList.remove('interim');
+    dom.subZh.textContent = '影音檔已載入！點右上角 ⚙️ 設定 Gemini API Key 即可超前同步預譯';
+    dom.subOrig.textContent = '';
+    dom.apiKeyBanner.classList.remove('hidden');
+    return;
+  }
+
+  const myToken = state.sessionToken;
+  const file = state.localFile;
+
+  // Hybrid engine:
+  // 1) <= 100MB: Instant in-memory audio decode + 2-way concurrent 25s/45s slicing (15x faster than realtime!)
+  // 2) > 100MB or decode failure (e.g. large MKV/MP4): Unlimited-size Hidden Look-Ahead Scout!
+  if (state.decodedLocalAudio || file.size <= LOCAL_MEMORY_DECODE_AUTO_CAP) {
+    if (!state.decodedLocalAudio) {
+      setStatus('working', '⚡ 正在快速提取音軌，馬上開始 0 延遲超前並發預譯...');
+      dom.subZh.classList.add('interim');
+      dom.subZh.textContent = '⚡ 正在快速解析音軌，約 3 秒後即進入 0 延遲對嘴同步...';
+      dom.subOrig.textContent = '（小於 100MB 自動啟用高速音軌並發；大檔則自動啟用隱藏分身超前預聽）';
+
+      try {
+        const decoded = await decodeLocalMediaAudio(file, LOCAL_MEMORY_DECODE_AUTO_CAP);
+        if (myToken !== state.sessionToken || state.localTranslateMode !== 'lookahead') return;
+        state.decodedLocalAudio = decoded;
+        state.duration = decoded.duration;
+      } catch {
+        if (myToken !== state.sessionToken || state.localTranslateMode !== 'lookahead') return;
+        // Fallback seamlessly to unlimited-size Hidden Look-Ahead Scout!
+        await startLocalScoutPipeline();
+        return;
+      }
+    }
+
+    stopLocalRealtimePipeline();
+    stopLocalLookAheadPipeline();
+    state.localLookAheadEngine = 'memory';
+    const cached = loadSubtitleCache(state.cacheKey);
+    const doneIndices =
+      cached && cached.chunkSec === state.settings.chunkSec && Array.isArray(cached.doneIndices)
+        ? cached.doneIndices
+        : [];
+    initSegments(state.duration || dom.nativeVideo.duration || 0, doneIndices);
+    state.pretransPaused = !state.localRealtimeEnabled;
+    updatePauseButtonUI();
+    updateLocalToolbarUI();
+    if (!state.pretransPaused) {
+      runPreTranslationLoop(myToken);
+    }
+    return;
+  }
+
+  // Large file (> 100MB): Directly engage Hidden Look-Ahead Scout (no RAM spike!)
+  dom.subZh.classList.add('interim');
+  dom.subZh.textContent = '🚀 偵測到大型影音檔！已啟動「隱藏超前分身」領先預聽翻譯中...';
+  dom.subOrig.textContent = '免等待整檔載入！可直接按播放（或稍等 5 秒讓前段緩衝），數秒後即進入 0 秒對嘴同步';
+  await startLocalScoutPipeline();
 }
 
 async function loadLocalVideoFile(file) {
@@ -1378,7 +1812,8 @@ async function loadLocalVideoFile(file) {
   resetCurrentSession();
   state.mode = 'local';
   state.localFile = file;
-  state.localTranslateMode = 'realtime';
+  state.localTranslateMode = 'lookahead';
+  state.localLookAheadEngine = 'none';
   state.localRealtimeEnabled = true;
   state.cacheKey = `local_${file.name}_${file.size}_${state.settings.targetLang}`;
   state.localObjectUrl = URL.createObjectURL(file);
@@ -1389,7 +1824,7 @@ async function loadLocalVideoFile(file) {
   dom.localMediaToolbar.classList.remove('hidden');
   dom.videoTitle.textContent = file.name;
   dom.audioBackdropName.textContent = file.name;
-  dom.audioBackdropSub.textContent = '按下下方播放鍵，立即開始即時語音翻譯';
+  dom.audioBackdropSub.textContent = '🚀 正在超前預譯字幕，按下播放即可 0 延遲同步觀看';
   updateLocalAudioStageUI(audioOnly);
 
   dom.nativeVideo.src = state.localObjectUrl;
@@ -1402,23 +1837,15 @@ async function loadLocalVideoFile(file) {
     state.cues = cached.cues;
     state.duration = cached.duration || 0;
     if (cached.detectedLang) updateLangBadge(cached.detectedLang);
+    // Reconstruct covered ranges from cached cues so we skip already-translated intros
+    if (state.cues.length > 0) {
+      addCoveredRange(state.cues[0].start, state.cues[state.cues.length - 1].end);
+    }
     renderTranscriptList();
     showToast(`⚡ 已載入此檔案先前的字幕紀錄（${state.cues.length} 句）`);
   }
 
-  if (!state.settings.apiKey) {
-    setStatus('error', '檔案已載入・請先設定 Gemini API Key 即可開始即時翻譯');
-    dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = '影音檔已載入！點右上角 ⚙️ 設定 Gemini API Key 後按播放即可即時翻譯';
-    dom.subOrig.textContent = '';
-    dom.apiKeyBanner.classList.remove('hidden');
-    return;
-  }
-
-  setStatus('ready', '影音檔已載入・按下播放鍵立即進行即時翻譯');
-  dom.subZh.classList.remove('interim');
-  dom.subZh.textContent = '🎧 影音檔已就緒！按下播放鍵即自動聽譯成中文字幕';
-  dom.subOrig.textContent = '支援任意大小 MP4 / MKV / MP3 / M4A / WAV，免等待；上方也可切換「後台預譯全片」';
+  await startLocalLookAheadPipeline();
 }
 
 function stopLocalRealtimePipeline() {
@@ -1449,9 +1876,11 @@ async function startLocalMediaRealtimePipeline() {
 
   state.audioCapture = new StreamAudioCapture({
     vadThreshold: 0.011,
-    silenceMs: 580,
-    maxChunkMs: 6500,
-    minChunkMs: 600,
+    silenceMs: 320,
+    softPauseMs: 170,
+    softFlushAfterMs: 1900,
+    maxChunkMs: 3000,
+    minChunkMs: 450,
     onLevel: (lvl) => {
       dom.localAudioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
     },
@@ -1468,7 +1897,7 @@ async function startLocalMediaRealtimePipeline() {
   });
 
   if (engine === 'live') {
-    setStatus('working', '正在連線 Gemini 3.8 Live 即時同傳串流...');
+    setStatus('working', '正在連線 Gemini 3.8 Live 極速同傳串流...');
     const client = new VideoLiveTranslator();
     state.liveClient = client;
 
@@ -1516,7 +1945,7 @@ async function startLocalMediaRealtimePipeline() {
             resume: true,
           })
           .catch(() => {
-            showToast('Live 連線中斷，已自動切回分段超省即時模式');
+            showToast('Live 連線中斷，已自動切回極速串流模式');
             state.settings.liveEngine = 'vad';
             saveSettingsToStorage();
             startLocalMediaRealtimePipeline();
@@ -1537,7 +1966,7 @@ async function startLocalMediaRealtimePipeline() {
       state.audioCapture.setPaused(dom.nativeVideo.paused);
       updateLocalToolbarUI();
     } catch (err) {
-      showToast(`3.8 Live 連線失敗（${err.message}），自動切換為分段超省即時模式`, 4500);
+      showToast(`3.8 Live 連線失敗（${err.message}），自動切換為極速串流模式`, 4500);
       state.settings.liveEngine = 'vad';
       saveSettingsToStorage();
       await startLocalMediaRealtimePipeline();
@@ -1545,12 +1974,12 @@ async function startLocalMediaRealtimePipeline() {
     return;
   }
 
-  // Default: VAD Chunked Real-Time Translation directly from <video>/<audio>
+  // Default realtime: Dynamic Adaptive VAD + SSE Streaming
   try {
     await state.audioCapture.startFromMediaElement(dom.nativeVideo, { mode: 'vad' });
     state.audioCapture.setPaused(dom.nativeVideo.paused);
     if (!dom.nativeVideo.paused) {
-      setStatus('live', `🎙️ 影音檔即時聽譯中（${state.settings.model}）`);
+      setStatus('live', `⚡ 影音檔極速串流聽譯中（${state.settings.model}）`);
     }
     updateLocalToolbarUI();
   } catch (err) {
@@ -1563,10 +1992,24 @@ async function switchLocalTranslateMode(newMode) {
   if (state.mode !== 'local' || !state.localFile) return;
   if (newMode === state.localTranslateMode) return;
 
+  abortAllPretransControllers();
+  state.pretransRunning = false;
+  stopLocalRealtimePipeline();
+  stopLocalLookAheadPipeline();
+
+  if (newMode === 'lookahead') {
+    state.localTranslateMode = 'lookahead';
+    state.localRealtimeEnabled = true;
+    updateLocalToolbarUI();
+    showToast('🚀 已切換為「超前同步預譯（0 延遲・不限大小）」');
+    await startLocalLookAheadPipeline();
+    return;
+  }
+
   if (newMode === 'realtime') {
-    if (state.pretransAbort) state.pretransAbort.abort();
-    state.pretransRunning = false;
     state.localTranslateMode = 'realtime';
+    state.localLookAheadEngine = 'none';
+    state.localRealtimeEnabled = true;
     dom.pretransBarWrap.classList.add('hidden');
     dom.pretransPauseBtn.classList.add('hidden');
     dom.retransChunkBtn.classList.add('hidden');
@@ -1574,37 +2017,36 @@ async function switchLocalTranslateMode(newMode) {
     if (!dom.nativeVideo.paused) {
       await startLocalMediaRealtimePipeline();
     } else {
-      setStatus('ready', '已切回即時翻譯模式（按播放即開始）');
+      setStatus('ready', '已切回極速串流即時模式（按播放即開始）');
     }
-    showToast('🎙️ 已切換為「邊播邊即時翻譯」模式');
+    showToast('🎙️ 已切換為「邊播邊即時翻（極速串流）」');
     return;
   }
 
-  // Switch to Background Pre-Translation mode
-  stopLocalRealtimePipeline();
+  // Explicit full memory pre-translation mode (up to 220MB)
   state.localTranslateMode = 'pretranslate';
+  state.localLookAheadEngine = 'memory';
   updateLocalToolbarUI();
   const myToken = state.sessionToken;
 
   if (!state.decodedLocalAudio) {
-    setStatus('working', '正在解析本機影音檔音軌以進行後台預譯...');
+    setStatus('working', '正在解析本機影音檔音軌以進行整檔並發預譯...');
     dom.subZh.classList.add('interim');
-    dom.subZh.textContent = '⏳ 正在本機提取音軌，馬上開始背景翻譯整部字幕...';
-    dom.subOrig.textContent = '（若檔案較大，可隨時切回「邊播邊即時翻譯」免等待）';
+    dom.subZh.textContent = '⏳ 正在本機提取音軌，馬上開始背景並發預譯整部字幕...';
+    dom.subOrig.textContent = '（若檔案大於 220MB，會自動切回「超前同步預譯」不限大小）';
 
     try {
-      const decoded = await decodeLocalMediaAudio(state.localFile);
+      const decoded = await decodeLocalMediaAudio(state.localFile, 220 * 1024 * 1024);
       if (myToken !== state.sessionToken || state.localTranslateMode !== 'pretranslate') return;
       state.decodedLocalAudio = decoded;
       state.duration = decoded.duration;
     } catch (err) {
       if (myToken !== state.sessionToken) return;
       showToast(err.message, 5000);
-      state.localTranslateMode = 'realtime';
+      state.localTranslateMode = 'lookahead';
+      state.localRealtimeEnabled = true;
       updateLocalToolbarUI();
-      if (!dom.nativeVideo.paused) {
-        await startLocalMediaRealtimePipeline();
-      }
+      await startLocalScoutPipeline();
       return;
     }
   }
@@ -1730,10 +2172,12 @@ async function startLiveAudioPipeline() {
   }
 
   state.audioCapture = new StreamAudioCapture({
-    vadThreshold: 0.013,
-    silenceMs: 650,
-    maxChunkMs: 6800,
-    minChunkMs: 650,
+    vadThreshold: 0.012,
+    silenceMs: 320,
+    softPauseMs: 170,
+    softFlushAfterMs: 1900,
+    maxChunkMs: 3000,
+    minChunkMs: 450,
     onLevel: (lvl) => {
       dom.audioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
     },
@@ -1844,8 +2288,8 @@ async function startLiveAudioPipeline() {
 }
 
 function enqueueVadTranslation(chunk) {
-  if (state.liveQueue.length >= 4) {
-    state.liveQueue.shift(); // Drop oldest backlog if audio is falling behind
+  if (state.liveQueue.length >= 3) {
+    state.liveQueue.shift(); // Drop oldest backlog immediately if falling behind
   }
   state.liveQueue.push(chunk);
   drainVadQueue();
@@ -1855,15 +2299,16 @@ async function drainVadQueue() {
   const isRealtimeActive =
     state.mode === 'capture' ||
     (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled);
-  if (state.liveInFlight >= 2 || state.liveQueue.length === 0 || !isRealtimeActive) return;
+  if (state.liveInFlight >= 3 || state.liveQueue.length === 0 || !isRealtimeActive) return;
 
   const chunk = state.liveQueue.shift();
   const activeMode = state.mode;
   const myToken = state.sessionToken;
+  const seq = ++state.liveStreamSeq;
   state.liveInFlight += 1;
 
   try {
-    const res = await translateLiveAudioUtterance({
+    const res = await translateLiveAudioUtteranceStream({
       apiKey: state.settings.apiKey,
       model: state.settings.model,
       audioBase64: chunk.base64,
@@ -1871,13 +2316,27 @@ async function drainVadQueue() {
       targetLang: state.settings.targetLang,
       glossary: state.settings.glossary,
       previousContext: state.lastTranslatedContext,
+      onPartial: ({ translation, original, detectedLanguage }) => {
+        if (myToken !== state.sessionToken || state.mode !== activeMode) return;
+        if (seq < state.liveLatestDisplayedSeq) return;
+        state.liveLatestDisplayedSeq = seq;
+        if (detectedLanguage) updateLangBadge(detectedLanguage);
+        if (translation) {
+          dom.subZh.classList.add('interim');
+          dom.subZh.textContent = translation;
+        }
+        if (original) {
+          dom.subOrig.textContent = original;
+        }
+      },
     });
     if (myToken !== state.sessionToken || state.mode !== activeMode) return;
     if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
     if (res.hasSpeech && (res.translation || res.original)) {
+      state.liveLatestDisplayedSeq = Math.max(state.liveLatestDisplayedSeq, seq);
       if (activeMode === 'local' && typeof chunk.mediaEndSec === 'number') {
         const endSec = chunk.mediaEndSec;
-        const startSec = Math.max(0, endSec - (chunk.durationSec || 3));
+        const startSec = Math.max(0, endSec - (chunk.durationSec || 2.5));
         appendLiveCue({ original: res.original, translation: res.translation, startSec, endSec });
       } else {
         appendLiveCue({ original: res.original, translation: res.translation });
@@ -2088,7 +2547,7 @@ function saveSettingsFromModal() {
   state.settings.apiKey = dom.apiKeyInput.value.trim();
   state.settings.model = dom.settingsModelSelect.value;
   state.settings.targetLang = dom.settingsTargetLang.value;
-  state.settings.chunkSec = Number(dom.settingsChunkSec.value) || 120;
+  state.settings.chunkSec = Number(dom.settingsChunkSec.value) || 45;
   state.settings.prefetchMode = dom.settingsPrefetchMode.value;
   state.settings.glossary = dom.settingsGlossary.value.trim();
 
@@ -2108,12 +2567,18 @@ function saveSettingsFromModal() {
       if (!state.pretransRunning && !state.pretransPaused) {
         runPreTranslationLoop(state.sessionToken);
       }
+    } else if (state.mode === 'local' && state.localTranslateMode === 'lookahead') {
+      if (state.localLookAheadEngine === 'none' || prevLang !== state.settings.targetLang) {
+        startLocalLookAheadPipeline();
+      } else if (state.localLookAheadEngine === 'memory' && !state.pretransRunning && !state.pretransPaused) {
+        runPreTranslationLoop(state.sessionToken);
+      }
     } else if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
       if (!dom.nativeVideo.paused) {
         startLocalMediaRealtimePipeline();
       } else {
-        setStatus('ready', '影音檔已載入・按下播放鍵立即進行即時翻譯');
-        dom.subZh.textContent = '🎧 已設定金鑰！按下播放鍵即自動即時翻譯成中文字幕';
+        setStatus('ready', '影音檔已載入・按下播放鍵立即進行極速串流翻譯');
+        dom.subZh.textContent = '🎧 已設定金鑰！按下播放鍵即自動極速串流翻譯成中文字幕';
       }
     }
   }
@@ -2181,9 +2646,17 @@ function bindEvents() {
     if (state.mode !== 'local') return;
     dom.audioDisc.classList.add('playing');
     dom.audioBackdropSub.textContent =
-      state.localTranslateMode === 'realtime' ? '🎙️ 播放中・即時語音翻譯進行中...' : '⚡ 播放中・背景預譯字幕同步中';
+      state.localTranslateMode === 'realtime'
+        ? '⚡ 播放中・極速串流語音翻譯進行中...'
+        : '🚀 播放中・0 延遲超前預譯字幕同步中';
 
-    if (state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
+    if (state.localTranslateMode === 'lookahead' && state.localRealtimeEnabled) {
+      if (state.localLookAheadEngine === 'scout' && state.lookAheadScout) {
+        await state.lookAheadScout.resumeFromUserGesture();
+      } else if (state.localLookAheadEngine === 'none' && state.settings.apiKey) {
+        await startLocalLookAheadPipeline();
+      }
+    } else if (state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
       if (!state.audioCapture) {
         await startLocalMediaRealtimePipeline();
       } else {
@@ -2193,7 +2666,7 @@ function bindEvents() {
           'live',
           state.settings.liveEngine === 'live'
             ? '🚀 影音檔 3.8 Live 極速同傳進行中'
-            : `🎙️ 影音檔即時聽譯中（${state.settings.model}）`
+            : `⚡ 影音檔極速串流聽譯中（${state.settings.model}）`
         );
       }
     }
@@ -2205,15 +2678,24 @@ function bindEvents() {
     dom.audioDisc.classList.remove('playing');
     if (state.localTranslateMode === 'realtime') {
       state.audioCapture?.setPaused(true, { flush: true });
+      state.liveClient?.sendAudioStreamEnd();
       dom.audioBackdropSub.textContent = '⏸ 已暫停播放（靜止不消耗 API 額度）';
       setStatus('ready', '已暫停播放（再按播放即繼續即時翻譯）');
+    } else if (state.localTranslateMode === 'lookahead' && state.localRealtimeEnabled) {
+      dom.audioBackdropSub.textContent = '⏸ 主畫面已暫停・超前預譯繼續緩衝中（領先達 +50s 自動暫停）';
     }
     updateLocalToolbarUI();
   });
 
   dom.nativeVideo.addEventListener('seeking', () => {
-    if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
+    if (state.mode !== 'local') return;
+    if (state.localTranslateMode === 'realtime') {
       state.audioCapture?.clearBuffers();
+      state.liveClient?.sendAudioStreamEnd();
+    } else if (state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+      handleLookAheadSeek(Number(dom.nativeVideo.currentTime) || 0);
+    } else {
+      prioritizeChunkForTime(Number(dom.nativeVideo.currentTime) || 0);
     }
   });
 
@@ -2222,6 +2704,7 @@ function bindEvents() {
     dom.audioDisc.classList.remove('playing');
     if (state.localTranslateMode === 'realtime') {
       state.audioCapture?.setPaused(true, { flush: true });
+      state.liveClient?.sendAudioStreamEnd();
       dom.audioBackdropSub.textContent = '✅ 播放結束（可點右下角「⬇ .SRT」下載字幕檔）';
       setStatus('ready', `播放結束・共即時翻譯 ${state.cues.length} 句字幕`);
     }
@@ -2243,11 +2726,31 @@ function bindEvents() {
 
   dom.localRealtimeToggleBtn.addEventListener('click', async () => {
     state.localRealtimeEnabled = !state.localRealtimeEnabled;
-    if (!state.localRealtimeEnabled) {
-      stopLocalRealtimePipeline();
-      setStatus('ready', '已暫停本機影音檔即時翻譯');
-    } else if (!dom.nativeVideo.paused) {
-      await startLocalMediaRealtimePipeline();
+    if (state.localTranslateMode === 'lookahead') {
+      if (state.localLookAheadEngine === 'scout') {
+        state.lookAheadScout?.setUserPaused(!state.localRealtimeEnabled);
+        if (state.localRealtimeEnabled) {
+          drainLookAheadQueue(state.sessionToken);
+        }
+      } else if (state.localLookAheadEngine === 'memory') {
+        state.pretransPaused = !state.localRealtimeEnabled;
+        if (state.pretransPaused) {
+          abortAllPretransControllers();
+        } else {
+          runPreTranslationLoop(state.sessionToken);
+        }
+        updatePauseButtonUI();
+      } else if (state.localRealtimeEnabled) {
+        await startLocalLookAheadPipeline();
+      }
+      setStatus('ready', state.localRealtimeEnabled ? '🚀 已恢復超前同步預譯' : '⏸ 已暫停超前同步預譯');
+    } else {
+      if (!state.localRealtimeEnabled) {
+        stopLocalRealtimePipeline();
+        setStatus('ready', '已暫停本機影音檔即時翻譯');
+      } else if (!dom.nativeVideo.paused) {
+        await startLocalMediaRealtimePipeline();
+      }
     }
     updateLocalToolbarUI();
   });
@@ -2351,8 +2854,8 @@ function bindEvents() {
 
   dom.pretransPauseBtn.addEventListener('click', () => {
     state.pretransPaused = !state.pretransPaused;
-    if (state.pretransPaused && state.pretransAbort) {
-      state.pretransAbort.abort();
+    if (state.pretransPaused) {
+      abortAllPretransControllers();
     }
     updatePauseButtonUI();
     if (!state.pretransPaused) {
@@ -2398,9 +2901,11 @@ function bindEvents() {
       localStorage.removeItem(STORAGE_KEYS.cachePrefix + state.cacheKey);
     }
     state.cues = [];
+    state.lookAheadCoveredRanges = [];
     state.segments.forEach((s) => (s.status = 'pending'));
     renderSegmentTrack();
     renderTranscriptList();
+    updateLocalBufferBadge();
     dom.subZh.textContent = '已清除此影片字幕快取';
     dom.subOrig.textContent = '';
     showToast('已清除目前影片快取');
@@ -2544,7 +3049,7 @@ function init() {
   bindEvents();
   handleIncomingQueryParams();
 
-  state.syncTimer = setInterval(syncSubtitleLoop, 100);
+  state.syncTimer = setInterval(syncSubtitleLoop, 60);
 }
 
 init();

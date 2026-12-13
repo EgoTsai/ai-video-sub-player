@@ -274,12 +274,19 @@ export function parseTimestampToSeconds(val) {
 
 /**
  * Normalizes cue timestamps from a clipped segment [chunkStart, chunkEnd].
+ * Supports optional audioDurationSec when audio was captured faster than 1.0x
+ * (Look-Ahead Scout mode) so cue timestamps map linearly back to exact movie seconds.
  * Automatically detects whether the model returned relative timestamps (0..dur)
  * or absolute video timestamps (chunkStart..chunkEnd).
  */
-export function normalizeSegmentCues(rawCues, chunkStart, chunkEnd) {
+export function normalizeSegmentCues(rawCues, chunkStart, chunkEnd, audioDurationSec = null) {
   if (!Array.isArray(rawCues) || rawCues.length === 0) return [];
-  const dur = Math.max(1, chunkEnd - chunkStart);
+  const mediaDur = Math.max(1, chunkEnd - chunkStart);
+  const clipDur =
+    typeof audioDurationSec === 'number' && Number.isFinite(audioDurationSec) && audioDurationSec >= 0.5
+      ? audioDurationSec
+      : mediaDur;
+  const scale = mediaDur / clipDur;
 
   const parsed = [];
   for (const item of rawCues) {
@@ -292,21 +299,21 @@ export function normalizeSegmentCues(rawCues, chunkStart, chunkEnd) {
     if (Number.isNaN(start)) continue;
     parsed.push({
       rawStart: start,
-      rawEnd: Number.isNaN(end) || end <= start ? start + 3.0 : end,
+      rawEnd: Number.isNaN(end) || end <= start ? start + 2.5 : end,
       original,
       translation: translation || original,
     });
   }
   if (parsed.length === 0) return [];
 
-  // Auto-detect absolute vs relative timestamps when chunkStart >= 45s
+  // Auto-detect absolute vs relative timestamps when chunkStart >= 45s and scale ~ 1
   let isAbsolute = false;
-  if (chunkStart >= 45) {
+  if (chunkStart >= 45 && Math.abs(scale - 1) < 0.15) {
     const absHits = parsed.filter(
       (c) => c.rawStart >= chunkStart - 4 && c.rawStart <= chunkEnd + 4
     ).length;
     const relHits = parsed.filter(
-      (c) => c.rawStart >= 0 && c.rawStart <= dur + 4
+      (c) => c.rawStart >= 0 && c.rawStart <= clipDur + 4
     ).length;
     if (absHits > relHits) {
       isAbsolute = true;
@@ -315,11 +322,11 @@ export function normalizeSegmentCues(rawCues, chunkStart, chunkEnd) {
 
   const out = [];
   for (const c of parsed) {
-    let s = isAbsolute ? c.rawStart : chunkStart + c.rawStart;
-    let e = isAbsolute ? c.rawEnd : chunkStart + c.rawEnd;
+    let s = isAbsolute ? c.rawStart : chunkStart + c.rawStart * scale;
+    let e = isAbsolute ? c.rawEnd : chunkStart + c.rawEnd * scale;
     if (s < chunkStart - 2 || s > chunkEnd + 2) continue;
-    s = Math.max(chunkStart, Math.min(chunkEnd - 0.2, s));
-    e = Math.max(s + 0.6, Math.min(chunkEnd + 1.5, e));
+    s = Math.max(chunkStart, Math.min(chunkEnd - 0.15, s));
+    e = Math.max(s + 0.55, Math.min(chunkEnd + 1.2, e));
     out.push({
       start: Number(s.toFixed(2)),
       end: Number(e.toFixed(2)),
@@ -331,8 +338,8 @@ export function normalizeSegmentCues(rawCues, chunkStart, chunkEnd) {
   out.sort((a, b) => a.start - b.start);
   // Prevent heavy overlap between consecutive cues
   for (let i = 0; i < out.length - 1; i++) {
-    if (out[i].end > out[i + 1].start + 0.1) {
-      out[i].end = Math.max(out[i].start + 0.5, out[i + 1].start);
+    if (out[i].end > out[i + 1].start + 0.08) {
+      out[i].end = Math.max(out[i].start + 0.45, out[i + 1].start);
     }
   }
   return out;
@@ -344,11 +351,12 @@ function buildSubtitlePrompt({ durationSec, targetLang = 'zh-TW', glossary = '',
   const ctxLine = previousContext
     ? `前一段最後台詞參考（保持人名與語氣一致，勿重複輸出前段內容）：「${previousContext.slice(-160)}」`
     : '';
+  const durStr = Number(durationSec).toFixed(1);
 
   return [
-    `你是專業影視雙語字幕翻譯師。請仔細聆聽這段長約 ${Math.round(durationSec)} 秒的影片語音，將所有對白與旁白切分成自然好讀的字幕條目。`,
+    `你是專業影視雙語字幕翻譯師。這段音訊總長度精確為 ${durStr} 秒，請仔細聆聽並將所有對白與旁白切分成自然好讀的字幕條目。`,
     `規則：`,
-    `1. start 與 end 必須以「本片段開頭為 0 秒」起算（範圍 0 到 ${Math.round(durationSec)}），單位為秒（例如 3.5、8.2），每句盡量精準貼合實際說話起訖，單句 1.5～6 秒、每句譯文不超過 26 個中文字以方便閱讀。`,
+    `1. start 與 end 必須以「本音訊開頭為 0.0 秒」起算（範圍 0.0 到 ${durStr} 秒），請嚴格貼合實際人聲開始與結束的秒數（誤差務必小於 0.5 秒，不要提前也不要延後）；單句約 1.2～4.5 秒、每句譯文不超過 26 個中文字。`,
     `2. 無論說話語言是日文、英文、韓文、粵語或其他外語，translation 欄位一律翻譯成${langCfg.instruction}；若原本就是中文，translation 直接輸出整理後的繁體中文。`,
     `3. original 欄位保留該句原語逐字稿（日文用漢字假名、英文保留原文、韓文保留韓文）。`,
     `4. 忽略純背景音樂與無意義雜音；若完全沒有人聲對話，回傳空陣列 cues: []。`,
@@ -566,7 +574,8 @@ export async function translateAudioSegmentWithTimestamps({
   audioBase64,
   mimeType = 'audio/wav',
   startSec = 0,
-  endSec = 90,
+  endSec = 45,
+  audioDurationSec = null,
   targetLang = 'zh-TW',
   glossary = '',
   previousContext = '',
@@ -574,8 +583,11 @@ export async function translateAudioSegmentWithTimestamps({
 }) {
   if (!apiKey || !apiKey.trim()) throw new Error('請先在右上角 ⚙️ 設定 Gemini API Key');
 
-  const durationSec = Math.max(5, endSec - startSec);
-  const prompt = buildSubtitlePrompt({ durationSec, targetLang, glossary, previousContext });
+  const promptDuration =
+    typeof audioDurationSec === 'number' && Number.isFinite(audioDurationSec) && audioDurationSec >= 0.5
+      ? audioDurationSec
+      : Math.max(2, endSec - startSec);
+  const prompt = buildSubtitlePrompt({ durationSec: promptDuration, targetLang, glossary, previousContext });
 
   let responseData = null;
   try {
@@ -588,7 +600,7 @@ export async function translateAudioSegmentWithTimestamps({
           { type: 'audio', data: audioBase64, mime_type: mimeType },
           { type: 'text', text: prompt },
         ],
-        generation_config: { temperature: 0.2 },
+        generation_config: { temperature: 0.15 },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -619,13 +631,268 @@ export async function translateAudioSegmentWithTimestamps({
 
   return {
     detectedLanguage: String(parsed.detected_language || '').trim().toLowerCase(),
-    cues: normalizeSegmentCues(parsed.cues, startSec, endSec),
+    cues: normalizeSegmentCues(parsed.cues, startSec, endSec, audioDurationSec),
   };
 }
 
 // ============================================================================
-// 3. Real-Time Tab Capture / Live Audio Utterance Translation (VAD Chunks)
+// 3. Real-Time Tab Capture / Live Audio Utterance Translation (Streaming SSE + VAD Fallback)
 // ============================================================================
+
+function parseStreamedSubtitleText(rawText) {
+  const clean = String(rawText || '').replace(/\r/g, '').trim();
+  if (!clean) return { hasSpeech: false, maybeSilence: true, detectedLanguage: '', translation: '', original: '' };
+  if (/^SILENCE\b/i.test(clean)) {
+    return { hasSpeech: false, maybeSilence: true, detectedLanguage: '', translation: '', original: '' };
+  }
+  // Avoid flashing partial "SIL..." while model is still typing "SILENCE"
+  if (clean.length <= 7 && 'SILENCE'.startsWith(clean.toUpperCase())) {
+    return { hasSpeech: false, maybeSilence: true, detectedLanguage: '', translation: '', original: '' };
+  }
+
+  let translation = '';
+  let original = '';
+  let detectedLanguage = '';
+
+  const lines = clean.split('\n');
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const zhMatch = line.match(/^(?:ZH|中|譯|翻譯)\s*[:：]\s*(.*)$/i);
+    if (zhMatch) {
+      translation = zhMatch[1].trim();
+      continue;
+    }
+    const origMatch = line.match(/^(?:ORIG|原|原文)\s*[:：]\s*(.*)$/i);
+    if (origMatch) {
+      original = origMatch[1].trim();
+      continue;
+    }
+    const langMatch = line.match(/^(?:LANG|語言)\s*[:：]\s*([a-zA-Z-]{2,10})/i);
+    if (langMatch) {
+      detectedLanguage = langMatch[1].trim().toLowerCase();
+      continue;
+    }
+    // Fallback if model omitted prefix on first line
+    if (!translation && !/^(?:ZH|ORIG|LANG)/i.test(line)) {
+      translation = line;
+    }
+  }
+
+  return {
+    hasSpeech: Boolean(translation || original),
+    maybeSilence: false,
+    detectedLanguage,
+    translation,
+    original,
+  };
+}
+
+async function consumeSseStream(resp, onEventJson) {
+  const reader = resp.body?.getReader();
+  if (!reader) throw new Error('ReadableStream not supported');
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let sepIdx;
+    while ((sepIdx = buffer.search(/\r?\n\r?\n/)) !== -1) {
+      const rawBlock = buffer.slice(0, sepIdx);
+      buffer = buffer.slice(sepIdx + (buffer[sepIdx] === '\r' ? 4 : 2));
+      const dataLines = [];
+      for (const line of rawBlock.split(/\r?\n/)) {
+        if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) continue;
+      const payload = dataLines.join('\n').trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        onEventJson(JSON.parse(payload));
+      } catch {
+        // ignore partial non-JSON chunk
+      }
+    }
+  }
+}
+
+/**
+ * Ultra-low-latency SSE streaming audio utterance translator.
+ * Streams Chinese translation FIRST (ZH: ... \n ORIG: ... \n LANG: ...)
+ * so the very first translated characters appear in ~350-600ms!
+ */
+export async function translateLiveAudioUtteranceStream({
+  apiKey,
+  model = 'gemini-3.5-flash-lite',
+  audioBase64,
+  mimeType = 'audio/wav',
+  targetLang = 'zh-TW',
+  glossary = '',
+  previousContext = '',
+  onPartial = null,
+  signal,
+}) {
+  if (!apiKey || !apiKey.trim()) throw new Error('請先設定 Gemini API Key');
+  const langCfg = TARGET_LANGUAGES[targetLang] || TARGET_LANGUAGES['zh-TW'];
+  const glossaryLine = formatGlossaryInstruction(glossary);
+  const ctxLine = previousContext ? `前一句語境：「${previousContext.slice(-80)}」` : '';
+
+  const prompt = [
+    `你是影片即時同步字幕口譯員。聆聽這段簡短語音並極速輸出：`,
+    `- 若只有配樂、音效或雜音沒有人聲，只輸出單字：SILENCE`,
+    `- 若有人聲說話，請嚴格照以下三行格式直接輸出（不要任何說明、引號或標記）：`,
+    `ZH: 精簡自然的${langCfg.instruction}（優先輸出這一行）`,
+    `ORIG: 原語逐字稿`,
+    `LANG: 語言代碼（如 ja / en / ko / zh）`,
+    glossaryLine,
+    ctxLine,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  let accText = '';
+  let usageObj = null;
+
+  const emitPartial = () => {
+    if (!onPartial) return;
+    const parsed = parseStreamedSubtitleText(accText);
+    if (!parsed.maybeSilence && parsed.translation) {
+      onPartial(parsed);
+    }
+  };
+
+  // Attempt 1: Interactions API v1 SSE Streaming (`stream: true`)
+  try {
+    const resp = await fetch(`${INTERACTIONS_URL}?alt=sse`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'x-goog-api-key': apiKey.trim(),
+      },
+      body: JSON.stringify({
+        model,
+        store: false,
+        stream: true,
+        input: [
+          { type: 'audio', data: audioBase64, mime_type: mimeType },
+          { type: 'text', text: prompt },
+        ],
+        generation_config: { temperature: 0.15, max_output_tokens: 180 },
+      }),
+      signal,
+    });
+
+    if (!resp.ok) {
+      const txt = await resp.text();
+      const err = new Error(redactSecrets(txt.slice(0, 260) || `HTTP ${resp.status}`));
+      err.status = resp.status;
+      throw err;
+    }
+
+    await consumeSseStream(resp, (ev) => {
+      const et = ev.event_type || '';
+      if (et === 'step.delta' || et === 'content.delta') {
+        if (ev.delta?.type === 'text' && typeof ev.delta.text === 'string') {
+          accText += ev.delta.text;
+          emitPartial();
+        }
+      } else if (et === 'step.start' && ev.step?.type === 'model_output' && Array.isArray(ev.step.content)) {
+        for (const blk of ev.step.content) {
+          if (blk?.type === 'text' && typeof blk.text === 'string') {
+            accText += blk.text;
+            emitPartial();
+          }
+        }
+      } else if (et === 'interaction.completed' || et === 'interaction.complete') {
+        usageObj = ev.interaction?.usage || ev.usage || usageObj;
+      }
+    });
+
+    if (usageObj) reportUsage(model, usageObj);
+    const finalParsed = parseStreamedSubtitleText(accText);
+    return {
+      hasSpeech: Boolean(finalParsed.hasSpeech && !finalParsed.maybeSilence),
+      detectedLanguage: finalParsed.detectedLanguage,
+      original: finalParsed.original,
+      translation: finalParsed.translation,
+    };
+  } catch (err1) {
+    if (err1.name === 'AbortError' || err1.status === 401 || err1.status === 403 || err1.status === 429) {
+      throw err1;
+    }
+
+    // Attempt 2: generateContent v1beta SSE Streaming fallback
+    accText = '';
+    usageObj = null;
+    try {
+      const url = `${GENERATE_BASE}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey.trim())}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [{ inlineData: { mimeType, data: audioBase64 } }, { text: prompt }],
+            },
+          ],
+          generationConfig: { temperature: 0.15, maxOutputTokens: 180 },
+        }),
+        signal,
+      });
+
+      if (!resp.ok) {
+        const txt = await resp.text();
+        const err = new Error(redactSecrets(txt.slice(0, 260) || `HTTP ${resp.status}`));
+        err.status = resp.status;
+        throw err;
+      }
+
+      await consumeSseStream(resp, (ev) => {
+        if (ev.usageMetadata) usageObj = ev.usageMetadata;
+        const parts = ev.candidates?.[0]?.content?.parts;
+        if (Array.isArray(parts)) {
+          for (const p of parts) {
+            if (p && typeof p.text === 'string' && !p.thought) {
+              accText += p.text;
+              emitPartial();
+            }
+          }
+        }
+      });
+
+      if (usageObj) reportUsage(model, usageObj);
+      const finalParsed = parseStreamedSubtitleText(accText);
+      return {
+        hasSpeech: Boolean(finalParsed.hasSpeech && !finalParsed.maybeSilence),
+        detectedLanguage: finalParsed.detectedLanguage,
+        original: finalParsed.original,
+        translation: finalParsed.translation,
+      };
+    } catch (err2) {
+      if (err2.name === 'AbortError' || err2.status === 401 || err2.status === 403 || err2.status === 429) {
+        throw err2;
+      }
+      // Attempt 3: Non-streaming JSON fallback
+      return translateLiveAudioUtterance({
+        apiKey,
+        model,
+        audioBase64,
+        mimeType,
+        targetLang,
+        glossary,
+        previousContext,
+        signal,
+      });
+    }
+  }
+}
 
 export async function translateLiveAudioUtterance({
   apiKey,

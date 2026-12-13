@@ -1,7 +1,10 @@
 /**
  * live-ws.js — Direct Browser WebSocket Client for Gemini 3.8 Live API
- * Tailored for real-time low-latency video subtitle translation (Tab Capture / Live Stream).
- * Includes contextWindowCompression + sessionResumption for uninterrupted multi-hour viewing.
+ * Tuned for ultra-low-latency real-time video subtitle translation:
+ *  - High-sensitivity server VAD (END_SENSITIVITY_HIGH, silenceDurationMs: 280, prefixPaddingMs: 120)
+ *  - Client Hybrid VAD audioStreamEnd flush on pause/seek
+ *  - contextWindowCompression + sessionResumption for uninterrupted multi-hour viewing
+ *  - Automatic graceful fallback if an optional setup field is rejected
  */
 
 import { TARGET_LANGUAGES, formatGlossaryInstruction, isValidModelId, redactSecrets } from './gemini-client.js';
@@ -14,12 +17,12 @@ export function buildVideoLiveInstruction(targetLang = 'zh-TW', glossary = '') {
   const glossaryLine = formatGlossaryInstruction(glossary);
 
   return [
-    `你是專業影片即時同步字幕口譯員，只負責把聽到的影片語音翻譯成字幕，絕不聊天、不回答問題、不加前言或說明。`,
-    `- 無論影片說話是日文、英文、韓文、粵語或其他外語，一律直接翻譯成精簡自然的${langCfg.instruction}。`,
-    `- 若影片本身講中文，直接順出自然的繁體中文口語字幕。`,
-    `- 每句譯文精簡好讀，不要重複已經翻譯過的句子。`,
+    `你是超低延遲同步字幕口譯員，只輸出影片語音的簡短同步字幕，絕不聊天、不問候、不回應問題、不加前言。`,
+    `- 聽到日文、英文、韓文、粵語或其他外語時，立刻翻成精簡自然的${langCfg.instruction}（每次短句 6～22 字，邊聽邊出字，絕不累積長段落）。`,
+    `- 若影片本身講中文，直接精簡輸出繁體中文口語字幕。`,
+    `- 不要重複翻譯已經講過的句子。`,
     glossaryLine ? `- ${glossaryLine}` : '',
-    `- 若只有背景音樂、特效聲或雜音沒有人聲，保持靜默。`,
+    `- 若只有背景音樂、特效聲或雜音沒有人聲，完全保持靜默。`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -45,7 +48,26 @@ export class VideoLiveTranslator {
     this.onGoAway = null;
   }
 
-  connect({ apiKey, model = 'gemini-3.8-live', targetLang = 'zh-TW', glossary = '', resume = false }) {
+  async connect(opts) {
+    try {
+      return await this._connectOnce({ ...opts, useFastVadConfig: true });
+    } catch (err) {
+      // If server closed before setupComplete due to optional VAD tuning field, retry once cleanly without it
+      if (!this.intentionalClose && /連線關閉|INVALID_ARGUMENT|realtimeInputConfig/i.test(err?.message || '')) {
+        return this._connectOnce({ ...opts, useFastVadConfig: false });
+      }
+      throw err;
+    }
+  }
+
+  _connectOnce({
+    apiKey,
+    model = 'gemini-3.8-live',
+    targetLang = 'zh-TW',
+    glossary = '',
+    resume = false,
+    useFastVadConfig = true,
+  }) {
     const handleToUse = resume ? this.resumptionHandle : '';
     this.disconnect(!resume);
 
@@ -79,7 +101,7 @@ export class VideoLiveTranslator {
       const timeoutId = setTimeout(() => {
         if (!this.setupDone) {
           this.disconnect(true);
-          done(false, new Error('Gemini Live 連線逾時，請檢查網路或改用分段即時模式'));
+          done(false, new Error('Gemini Live 連線逾時，請檢查網路或改用極速串流模式'));
         }
       }, 12000);
 
@@ -120,6 +142,18 @@ export class VideoLiveTranslator {
           sessionResumption: handleToUse ? { handle: handleToUse } : {},
         };
 
+        if (useFastVadConfig) {
+          setup.realtimeInputConfig = {
+            automaticActivityDetection: {
+              disabled: false,
+              startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+              prefixPaddingMs: 120,
+              silenceDurationMs: 280,
+            },
+          };
+        }
+
         try {
           ws.send(JSON.stringify({ setup }));
         } catch (err) {
@@ -144,7 +178,7 @@ export class VideoLiveTranslator {
       ws.onerror = () => {
         clearTimeout(timeoutId);
         this._emitState('error', 'Live 串流連線中斷');
-        done(false, new Error('Live 串流連線失敗，請確認 API Key 權限或改用分段即時模式'));
+        done(false, new Error('Live 串流連線失敗，請確認 API Key 權限或改用極速串流模式'));
       };
 
       ws.onclose = (ev) => {
@@ -178,6 +212,24 @@ export class VideoLiveTranslator {
       );
     } catch {
       // ignore send error
+    }
+  }
+
+  /**
+   * Hybrid VAD signal: flushes any pending speech segment immediately on pause/seek.
+   */
+  sendAudioStreamEnd() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.setupDone) return;
+    try {
+      this.ws.send(
+        JSON.stringify({
+          realtimeInput: {
+            audioStreamEnd: true,
+          },
+        })
+      );
+    } catch {
+      // ignore
     }
   }
 
