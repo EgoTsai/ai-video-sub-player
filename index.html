@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.1.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.2.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.1</span>
+            <span class="version-tag">v1.2</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -48,6 +48,10 @@
 
         <button type="button" class="pill-btn cost-pill" id="costPillBtn" title="本月估算花費（點擊開啟設定與明細）">
           本月 NT$0.0
+        </button>
+
+        <button type="button" class="icon-btn active-toggle" id="topTranscriptToggleBtn" title="收合或展開右側雙語字幕時間軸">
+          <span id="topTranscriptToggleLabel">◫ 收合時間軸</span>
         </button>
 
         <button type="button" class="icon-btn" id="bookmarkletBtn" title="在任意網頁自動偵測最大主影片的書籤工具">
@@ -231,6 +235,9 @@
             <!-- Native HTML5 Video (Local file / Direct MP4 / HLS) -->
             <video id="nativeVideo" class="player-layer hidden" controls playsinline></video>
 
+            <!-- Instant On-Screen Seek / Speed HUD Feedback -->
+            <div id="seekHud" class="seek-hud hidden" aria-hidden="true">⏩ +5 秒</div>
+
             <!-- Generic Embed Iframe (Vimeo / Bilibili / NicoNico / Dailymotion) -->
             <iframe
               id="embedIframe"
@@ -292,6 +299,15 @@
             <!-- Subtitle Control Strip -->
             <div class="subtitle-controls">
               <div class="ctrl-group">
+                <div class="ctrl-pair speed-group" id="speedControlGroup" title="影片播放速度（支援鍵盤 ← 回跳 5 秒 / → 快轉 5 秒）">
+                  <button type="button" class="ctrl-btn speed-btn active" data-rate="1">1.0x</button>
+                  <button type="button" class="ctrl-btn speed-btn" data-rate="1.5">1.5x</button>
+                  <button type="button" class="ctrl-btn speed-btn" data-rate="2">2.0x</button>
+                </div>
+                <div class="ctrl-pair" title="快捷鍵：鍵盤 ← 回跳 5 秒 / → 快轉 5 秒">
+                  <button type="button" class="ctrl-btn" id="seekBack5Btn">⏪ -5s</button>
+                  <button type="button" class="ctrl-btn" id="seekFwd5Btn">+5s ⏩</button>
+                </div>
                 <button type="button" class="ctrl-btn active" id="toggleOrigBtn" title="顯示或隱藏外文原文（快捷鍵 B）">
                   原文
                 </button>
@@ -338,6 +354,7 @@
           <div class="panel-actions">
             <button type="button" class="mini-btn" id="copyTranscriptBtn" title="複製全部雙語字幕文字">複製</button>
             <button type="button" class="mini-btn" id="clearCacheBtn" title="清除目前影片的字幕快取">清空</button>
+            <button type="button" class="mini-btn" id="collapseTranscriptBtn" title="收合右側時間軸面板">❯ 收合</button>
           </div>
         </div>
         <div class="panel-search-wrap">
@@ -475,6 +492,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.1.0"></script>
+  <script type="module" src="./app.js?v=1.2.0"></script>
 </body>
 </html>

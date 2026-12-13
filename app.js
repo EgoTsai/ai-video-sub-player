@@ -2,7 +2,7 @@
  * app.js — Main Controller for 影譯字幕 (AI Video Sub Player)
  */
 
-import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.1.0';
+import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.2.0';
 import {
   USD_TO_TWD,
   TARGET_LANGUAGES,
@@ -13,13 +13,13 @@ import {
   translateLiveAudioUtterance,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=1.1.0';
+} from './gemini-client.js?v=1.2.0';
 import {
   StreamAudioCapture,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=1.1.0';
-import { VideoLiveTranslator } from './live-ws.js?v=1.1.0';
+} from './audio-capture.js?v=1.2.0';
+import { VideoLiveTranslator } from './live-ws.js?v=1.2.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -65,6 +65,8 @@ const DEFAULT_SETTINGS = {
   showOriginal: true,
   overlaySubtitles: false,
   fontSizeIndex: 1, // 'md'
+  playbackRate: 1,
+  transcriptCollapsed: false,
 };
 
 // ============================================================================
@@ -130,6 +132,8 @@ const dom = {
   statusText: $('statusText'),
   quickModelSelect: $('quickModelSelect'),
   costPillBtn: $('costPillBtn'),
+  topTranscriptToggleBtn: $('topTranscriptToggleBtn'),
+  topTranscriptToggleLabel: $('topTranscriptToggleLabel'),
   bookmarkletBtn: $('bookmarkletBtn'),
   settingsBtn: $('settingsBtn'),
 
@@ -176,6 +180,7 @@ const dom = {
   audioBackdropName: $('audioBackdropName'),
   audioBackdropSub: $('audioBackdropSub'),
   nativeVideo: $('nativeVideo'),
+  seekHud: $('seekHud'),
   embedIframe: $('embedIframe'),
   captureStage: $('captureStage'),
   captureVideoWrap: $('captureVideoWrap'),
@@ -196,6 +201,9 @@ const dom = {
   subZh: $('subZh'),
   subOrig: $('subOrig'),
 
+  speedControlGroup: $('speedControlGroup'),
+  seekBack5Btn: $('seekBack5Btn'),
+  seekFwd5Btn: $('seekFwd5Btn'),
   toggleOrigBtn: $('toggleOrigBtn'),
   toggleOverlayBtn: $('toggleOverlayBtn'),
   fontDecBtn: $('fontDecBtn'),
@@ -212,6 +220,7 @@ const dom = {
   cueCountBadge: $('cueCountBadge'),
   copyTranscriptBtn: $('copyTranscriptBtn'),
   clearCacheBtn: $('clearCacheBtn'),
+  collapseTranscriptBtn: $('collapseTranscriptBtn'),
   transcriptSearch: $('transcriptSearch'),
   transcriptList: $('transcriptList'),
 
@@ -347,6 +356,106 @@ function applySettingsToUI() {
   FONT_SIZES.forEach((sz) => dom.subtitleDisplay.classList.remove(`size-${sz}`));
   const szName = FONT_SIZES[Math.max(0, Math.min(FONT_SIZES.length - 1, state.settings.fontSizeIndex))];
   dom.subtitleDisplay.classList.add(`size-${szName}`);
+
+  applyTranscriptCollapsedUI();
+  applyPlaybackRateUI();
+}
+
+let seekHudTimer = null;
+function showSeekHud(text) {
+  if (!dom.seekHud) return;
+  dom.seekHud.textContent = text;
+  dom.seekHud.classList.remove('hidden');
+  clearTimeout(seekHudTimer);
+  seekHudTimer = setTimeout(() => {
+    dom.seekHud.classList.add('hidden');
+  }, 800);
+}
+
+function applyTranscriptCollapsedUI() {
+  const collapsed = Boolean(state.settings.transcriptCollapsed);
+  dom.workspace.classList.toggle('transcript-collapsed', collapsed);
+  if (dom.topTranscriptToggleLabel) {
+    dom.topTranscriptToggleLabel.textContent = collapsed ? '◫ 展開時間軸' : '◫ 收合時間軸';
+  }
+  if (dom.topTranscriptToggleBtn) {
+    dom.topTranscriptToggleBtn.classList.toggle('active-toggle', !collapsed);
+  }
+  if (dom.toggleTranscriptBtn) {
+    dom.toggleTranscriptBtn.textContent = collapsed ? '☰ 展開時間軸' : '☰ 收合時間軸';
+  }
+}
+
+function toggleTranscriptPanel(forceCollapsed) {
+  state.settings.transcriptCollapsed =
+    typeof forceCollapsed === 'boolean' ? forceCollapsed : !state.settings.transcriptCollapsed;
+  saveSettingsToStorage();
+  applyTranscriptCollapsedUI();
+}
+
+function applyPlaybackRateUI() {
+  const rate = Number(state.settings.playbackRate) || 1;
+  if (dom.speedControlGroup) {
+    dom.speedControlGroup.querySelectorAll('.speed-btn').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.rate) === rate);
+    });
+  }
+}
+
+function setPlaybackRate(rate, { notify = true } = {}) {
+  const cleanRate = [1, 1.5, 2].includes(Number(rate)) ? Number(rate) : 1;
+  state.settings.playbackRate = cleanRate;
+  saveSettingsToStorage();
+  applyPlaybackRateUI();
+
+  if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
+    try {
+      state.ytPlayer.setPlaybackRate(cleanRate);
+    } catch {
+      // ignore
+    }
+  }
+  if (dom.nativeVideo) {
+    try {
+      dom.nativeVideo.playbackRate = cleanRate;
+    } catch {
+      // ignore
+    }
+  }
+  if (notify) {
+    showSeekHud(`⚡ 播放速度 ${cleanRate.toFixed(1)}x`);
+  }
+}
+
+function seekByDelta(deltaSec) {
+  if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
+    try {
+      const cur = Number(state.ytPlayer.getCurrentTime()) || 0;
+      const dur = Number(state.ytPlayer.getDuration()) || 0;
+      const next = Math.max(0, dur > 0 ? Math.min(dur, cur + deltaSec) : cur + deltaSec);
+      state.ytPlayer.seekTo(next, true);
+      prioritizeChunkForTime(next);
+      const arrow = deltaSec >= 0 ? `⏩ +${deltaSec} 秒` : `⏪ ${deltaSec} 秒`;
+      showSeekHud(`${arrow}（${formatTime(next)}）`);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  if (state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls') {
+    const cur = Number(dom.nativeVideo.currentTime) || 0;
+    const dur = Number.isFinite(dom.nativeVideo.duration) ? dom.nativeVideo.duration : 0;
+    const next = Math.max(0, dur > 0 ? Math.min(dur, cur + deltaSec) : cur + deltaSec);
+    dom.nativeVideo.currentTime = next;
+    if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
+      state.audioCapture?.clearBuffers();
+    } else {
+      prioritizeChunkForTime(next);
+    }
+    const arrow = deltaSec >= 0 ? `⏩ +${deltaSec} 秒` : `⏪ ${deltaSec} 秒`;
+    showSeekHud(`${arrow}（${formatTime(next)}）`);
+  }
 }
 
 function loadUsage() {
@@ -491,6 +600,7 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
     end: Number(end.toFixed(2)),
     original: original || '',
     translation: translation || original || '',
+    createdAt: Date.now(),
   };
   state.cues.push(cue);
   if (state.mode === 'local') {
@@ -509,21 +619,38 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
   }
 }
 
-function renderTranscriptList(scrollToBottom = false) {
+function renderTranscriptList(scrollToTop = false) {
   const query = (dom.transcriptSearch.value || '').trim().toLowerCase();
   const total = state.cues.length;
   dom.cueCountBadge.textContent = `${total} 句`;
 
   if (total === 0) {
     dom.transcriptList.innerHTML =
-      '<div class="transcript-empty">載入影片後，已翻譯的雙語字幕會即時列在這裡。<br />點擊任一句即可跳轉到該秒數！</div>';
+      '<div class="transcript-empty">載入影片後，已翻譯的雙語字幕會即時列在這裡。<br />最新字幕在最上方，點擊任一句即可跳轉！</div>';
     return;
+  }
+
+  // Always show NEWEST subtitle at the top, OLDEST at the bottom
+  const indices = [];
+  for (let i = 0; i < total; i++) indices.push(i);
+  const isRealtimeOrder =
+    state.mode === 'capture' || (state.mode === 'local' && state.localTranslateMode === 'realtime');
+  if (isRealtimeOrder) {
+    indices.sort((a, b) => {
+      const ca = state.cues[a].createdAt || 0;
+      const cb = state.cues[b].createdAt || 0;
+      if (cb !== ca) return cb - ca;
+      return b - a;
+    });
+  } else {
+    indices.reverse();
   }
 
   const frag = document.createDocumentFragment();
   let shown = 0;
 
-  for (let i = 0; i < total; i++) {
+  for (let k = 0; k < indices.length; k++) {
+    const i = indices[k];
     const c = state.cues[i];
     if (
       query &&
@@ -566,8 +693,8 @@ function renderTranscriptList(scrollToBottom = false) {
     dom.transcriptList.innerHTML = '<div class="transcript-empty">找不到符合關鍵字的字幕</div>';
   } else {
     dom.transcriptList.appendChild(frag);
-    if (scrollToBottom) {
-      dom.transcriptList.scrollTop = dom.transcriptList.scrollHeight;
+    if (scrollToTop) {
+      dom.transcriptList.scrollTop = 0;
     }
   }
 }
@@ -1151,6 +1278,11 @@ async function mountYouTubePlayer(parsed, providedTitle) {
           onReady: (ev) => {
             state.ytReady = true;
             if (myToken !== state.sessionToken) return;
+            try {
+              ev.target.setPlaybackRate(Number(state.settings.playbackRate) || 1);
+            } catch {
+              // ignore
+            }
             const d = Number(ev.target.getDuration()) || 0;
             if (d > 0) state.duration = d;
             const title = ev.target.getVideoData?.()?.title;
@@ -2031,6 +2163,11 @@ function bindEvents() {
 
   // Local media player lifecycle -> automatic live audio translation on Play/Pause/Seek!
   dom.nativeVideo.addEventListener('loadedmetadata', () => {
+    try {
+      dom.nativeVideo.playbackRate = Number(state.settings.playbackRate) || 1;
+    } catch {
+      // ignore
+    }
     if (state.mode !== 'local') return;
     if (Number.isFinite(dom.nativeVideo.duration) && dom.nativeVideo.duration > 0) {
       state.duration = dom.nativeVideo.duration;
@@ -2167,6 +2304,15 @@ function bindEvents() {
     setStatus('idle', '已停止分頁擷取');
   });
 
+  // Playback speed (1.0x / 1.5x / 2.0x) & ±5s quick buttons
+  if (dom.speedControlGroup) {
+    dom.speedControlGroup.querySelectorAll('.speed-btn').forEach((btn) => {
+      btn.addEventListener('click', () => setPlaybackRate(Number(btn.dataset.rate) || 1));
+    });
+  }
+  dom.seekBack5Btn.addEventListener('click', () => seekByDelta(-5));
+  dom.seekFwd5Btn.addEventListener('click', () => seekByDelta(5));
+
   // Subtitle controls
   dom.toggleOrigBtn.addEventListener('click', () => {
     state.settings.showOriginal = !state.settings.showOriginal;
@@ -2241,9 +2387,9 @@ function bindEvents() {
     }
   });
 
-  dom.toggleTranscriptBtn.addEventListener('click', () => {
-    dom.workspace.classList.toggle('transcript-collapsed');
-  });
+  dom.toggleTranscriptBtn.addEventListener('click', () => toggleTranscriptPanel());
+  dom.topTranscriptToggleBtn.addEventListener('click', () => toggleTranscriptPanel());
+  dom.collapseTranscriptBtn.addEventListener('click', () => toggleTranscriptPanel(true));
 
   dom.transcriptSearch.addEventListener('input', () => renderTranscriptList());
   dom.copyTranscriptBtn.addEventListener('click', () => copyAllTranscript());
@@ -2317,6 +2463,25 @@ function bindEvents() {
       if (ev.target === backdrop) backdrop.classList.add('hidden');
     });
   });
+
+  // Capture-phase ArrowLeft / ArrowRight (±5s) so native <video controls> doesn't double-jump
+  window.addEventListener(
+    'keydown',
+    (ev) => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      if (ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return;
+      const el = document.activeElement;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      if (state.mode !== 'youtube' && state.mode !== 'local' && state.mode !== 'direct' && state.mode !== 'hls') {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      seekByDelta(ev.key === 'ArrowRight' ? 5 : -5);
+    },
+    true
+  );
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
