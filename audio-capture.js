@@ -142,6 +142,7 @@ export class StreamAudioCapture {
     this.workletNode = null;
     this.sampleRate = 48000;
     this.running = false;
+    this.paused = false;
     this.mode = 'vad'; // 'vad' | 'live'
 
     // VAD state
@@ -153,13 +154,28 @@ export class StreamAudioCapture {
     this.lastVoiceTs = 0;
     this.speechStartTs = 0;
 
-    // Live PCM batcher (~120ms packets)
+    // Live PCM batcher (~140ms packets)
     this.liveBuffers = [];
     this.liveSamples = 0;
   }
 
   setMode(mode) {
     this.mode = mode === 'live' ? 'live' : 'vad';
+    this._resetBuffers();
+  }
+
+  setPaused(paused, { flush = false } = {}) {
+    if (paused && flush && this.mode === 'vad' && this.speaking) {
+      this._flushVadSegment();
+    }
+    this.paused = Boolean(paused);
+    if (this.paused) {
+      this._resetBuffers();
+      if (this.onLevel) this.onLevel(0);
+    }
+  }
+
+  clearBuffers() {
     this._resetBuffers();
   }
 
@@ -171,6 +187,12 @@ export class StreamAudioCapture {
     this.speaking = false;
     this.liveBuffers = [];
     this.liveSamples = 0;
+  }
+
+  async resumeContext() {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      await this.ctx.resume();
+    }
   }
 
   async startFromStream(mediaStream, { mode = 'vad', monitorPlayback = false } = {}) {
@@ -188,6 +210,7 @@ export class StreamAudioCapture {
     }
     this.sampleRate = this.ctx.sampleRate || 48000;
     this.mode = mode === 'live' ? 'live' : 'vad';
+    this.paused = false;
     this._resetBuffers();
 
     await this.ctx.audioWorklet.addModule('./pcm-worklet.js');
@@ -195,7 +218,7 @@ export class StreamAudioCapture {
     this.workletNode = new AudioWorkletNode(this.ctx, 'pcm-capture-processor');
 
     this.workletNode.port.onmessage = (ev) => {
-      if (!this.running) return;
+      if (!this.running || this.paused) return;
       const samples = ev.data;
       if (samples && samples.length > 0) {
         this._handleFrame(samples);
@@ -206,6 +229,63 @@ export class StreamAudioCapture {
     if (monitorPlayback) {
       this.sourceNode.connect(this.ctx.destination);
     }
+    this.running = true;
+  }
+
+  /**
+   * Connects directly to an HTML5 <video> or <audio> element using a reusable
+   * MediaElementAudioSourceNode (kept permanently routed to speakers so playback
+   * audio works cleanly across multiple loaded files and mode toggles).
+   */
+  async startFromMediaElement(mediaEl, { mode = 'vad' } = {}) {
+    this.mode = mode === 'live' ? 'live' : 'vad';
+    this.paused = Boolean(mediaEl.paused);
+    this._resetBuffers();
+
+    // Reuse persistent AudioContext + MediaElementAudioSourceNode stored on the element
+    if (!mediaEl.__vsAudioTap) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      await ctx.audioWorklet.addModule('./pcm-worklet.js');
+      const source = ctx.createMediaElementSource(mediaEl);
+      // Permanently connect to destination so user always hears normal audio!
+      source.connect(ctx.destination);
+      mediaEl.__vsAudioTap = { ctx, source };
+    }
+
+    const { ctx, source } = mediaEl.__vsAudioTap;
+    this.ctx = ctx;
+    this.sourceNode = source;
+    this.sampleRate = ctx.sampleRate || 48000;
+    this._isPersistentElementSource = true;
+
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Will resume on play user gesture
+      }
+    }
+
+    if (this.workletNode) {
+      try {
+        this.sourceNode.disconnect(this.workletNode);
+        this.workletNode.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+
+    this.workletNode = new AudioWorkletNode(ctx, 'pcm-capture-processor');
+    this.workletNode.port.onmessage = (ev) => {
+      if (!this.running || this.paused) return;
+      const samples = ev.data;
+      if (samples && samples.length > 0) {
+        this._handleFrame(samples);
+      }
+    };
+
+    this.sourceNode.connect(this.workletNode);
     this.running = true;
   }
 
@@ -301,6 +381,29 @@ export class StreamAudioCapture {
 
   stop() {
     this.running = false;
+    this.paused = false;
+    if (this._isPersistentElementSource) {
+      try {
+        if (this.sourceNode && this.workletNode) {
+          this.sourceNode.disconnect(this.workletNode);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        this.workletNode?.disconnect();
+      } catch {
+        // ignore
+      }
+      this.workletNode = null;
+      this.sourceNode = null;
+      this.ctx = null;
+      this._isPersistentElementSource = false;
+      this._resetBuffers();
+      if (this.onLevel) this.onLevel(0);
+      return;
+    }
+
     try {
       this.workletNode?.disconnect();
     } catch {
@@ -320,6 +423,7 @@ export class StreamAudioCapture {
     this.sourceNode = null;
     this.ctx = null;
     this._resetBuffers();
+    if (this.onLevel) this.onLevel(0);
   }
 }
 

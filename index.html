@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.0.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.1.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.0</span>
+            <span class="version-tag">v1.1</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -97,10 +97,15 @@
         <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕">
           <span>🖥️ 擷取 Chrome 分頁即時翻</span>
         </button>
-        <button type="button" class="secondary-btn" id="localFileBtn" title="選擇電腦裡的日文／英文／韓文影片檔">
-          <span>📁 本機影片</span>
+        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MP3/M4A/WAV），播放即即時翻譯">
+          <span>📁 讀取影音檔（即時翻）</span>
         </button>
-        <input type="file" id="localFileInput" accept="video/*,audio/*" class="hidden" />
+        <input
+          type="file"
+          id="localFileInput"
+          accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.avi,.m4v,.mp3,.m4a,.wav,.flac,.ogg,.aac"
+          class="hidden"
+        />
       </div>
     </section>
 
@@ -158,6 +163,33 @@
             </div>
           </div>
 
+          <!-- Local Video/Audio File Toolbar (Real-Time Live Translation + Optional Full Pre-Translate) -->
+          <div class="local-toolbar hidden" id="localMediaToolbar">
+            <div class="capture-left">
+              <span class="live-dot local-dot" id="localLiveDot"></span>
+              <span class="local-label" id="localModeLabel">影音檔即時翻譯就緒（按播放即開始）</span>
+              <div class="audio-meter" title="影音檔即時收音量">
+                <div class="audio-meter-fill" id="localAudioMeterFill"></div>
+              </div>
+            </div>
+            <div class="capture-controls">
+              <select id="localTranslateModeSelect" class="mini-select" title="選擇本機影音檔的翻譯方式">
+                <option value="realtime">🎙️ 邊播邊即時翻譯（免等待・不限大小）</option>
+                <option value="pretranslate">⚡ 後台預譯全片（時間軸精準預讀）</option>
+              </select>
+              <select id="localLiveEngineSelect" class="mini-select" title="選擇即時語音翻譯引擎">
+                <option value="vad">⚡ 分段超省（VAD 斷句）</option>
+                <option value="live">🚀 3.8 Live 極速同傳</option>
+              </select>
+              <button type="button" class="mini-btn active" id="localRealtimeToggleBtn" title="暫停或開啟本機影音檔即時翻譯">
+                🎙️ 即時翻譯：開
+              </button>
+              <button type="button" class="mini-btn" id="localChangeFileBtn" title="開啟另一個影片或音訊檔案">
+                📂 換檔案
+              </button>
+            </div>
+          </div>
+
           <!-- Video Viewport (16:9) -->
           <div class="video-viewport" id="videoViewport">
             <!-- Empty Welcome State -->
@@ -179,9 +211,9 @@
                   <p>日劇、動畫、新聞、Twitch、NicoNico 通通支援！可框選鎖定最大主影片畫面，即時翻出繁中字幕。</p>
                 </div>
                 <div class="feature-card">
-                  <div class="feature-icon">🎯</div>
-                  <h3>3. 一鍵抓主影片書籤</h3>
-                  <p>把「抓主影片書籤」拖到 Chrome 書籤列，在任何多影片網頁按一下，自動量測並抓出面積最大的主影片。</p>
+                  <div class="feature-icon">📁</div>
+                  <h3>3. 讀取本機影音檔即時翻</h3>
+                  <p>點上方「讀取影音檔」或直接拖曳 MP4 / MKV / MP3 / M4A / WAV 進來，按播放立刻邊聽邊翻出繁中字幕，也支援後台預譯！</p>
                 </div>
               </div>
             </div>
@@ -189,8 +221,15 @@
             <!-- YouTube Player Mount -->
             <div id="ytPlayerHost" class="player-layer hidden"></div>
 
+            <!-- Audio-only Visual Backdrop (shown behind controls when an MP3/M4A/WAV audio file is loaded) -->
+            <div id="audioFileBackdrop" class="audio-file-backdrop hidden">
+              <div class="audio-disc" id="audioDisc">🎵</div>
+              <div class="audio-file-name" id="audioBackdropName">音訊檔案</div>
+              <div class="audio-file-sub" id="audioBackdropSub">按下下方播放鍵，立即開始即時語音翻譯</div>
+            </div>
+
             <!-- Native HTML5 Video (Local file / Direct MP4 / HLS) -->
-            <video id="nativeVideo" class="player-layer hidden" controls playsinline crossorigin="anonymous"></video>
+            <video id="nativeVideo" class="player-layer hidden" controls playsinline></video>
 
             <!-- Generic Embed Iframe (Vimeo / Bilibili / NicoNico / Dailymotion) -->
             <iframe
@@ -436,6 +475,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.0.0"></script>
+  <script type="module" src="./app.js?v=1.1.0"></script>
 </body>
 </html>

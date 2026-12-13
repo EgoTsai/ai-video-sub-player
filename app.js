@@ -2,7 +2,7 @@
  * app.js — Main Controller for 影譯字幕 (AI Video Sub Player)
  */
 
-import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.0.0';
+import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.1.0';
 import {
   USD_TO_TWD,
   TARGET_LANGUAGES,
@@ -13,13 +13,13 @@ import {
   translateLiveAudioUtterance,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=1.0.0';
+} from './gemini-client.js?v=1.1.0';
 import {
   StreamAudioCapture,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=1.0.0';
-import { VideoLiveTranslator } from './live-ws.js?v=1.0.0';
+} from './audio-capture.js?v=1.1.0';
+import { VideoLiveTranslator } from './live-ws.js?v=1.1.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -90,6 +90,10 @@ const state = {
   ytReady: false,
   hlsInstance: null,
   localObjectUrl: '',
+  localFile: null,
+  localTranslateMode: 'realtime', // 'realtime' | 'pretranslate'
+  localRealtimeEnabled: true,
+  localIsAudioOnly: false,
   decodedLocalAudio: null,
 
   // Background pre-translation queue
@@ -155,9 +159,22 @@ const dom = {
   resetCropBtn: $('resetCropBtn'),
   stopCaptureBtn: $('stopCaptureBtn'),
 
+  localMediaToolbar: $('localMediaToolbar'),
+  localLiveDot: $('localLiveDot'),
+  localModeLabel: $('localModeLabel'),
+  localAudioMeterFill: $('localAudioMeterFill'),
+  localTranslateModeSelect: $('localTranslateModeSelect'),
+  localLiveEngineSelect: $('localLiveEngineSelect'),
+  localRealtimeToggleBtn: $('localRealtimeToggleBtn'),
+  localChangeFileBtn: $('localChangeFileBtn'),
+
   videoViewport: $('videoViewport'),
   emptyStage: $('emptyStage'),
   ytPlayerHost: $('ytPlayerHost'),
+  audioFileBackdrop: $('audioFileBackdrop'),
+  audioDisc: $('audioDisc'),
+  audioBackdropName: $('audioBackdropName'),
+  audioBackdropSub: $('audioBackdropSub'),
   nativeVideo: $('nativeVideo'),
   embedIframe: $('embedIframe'),
   captureStage: $('captureStage'),
@@ -317,6 +334,7 @@ function saveSettingsToStorage() {
 function applySettingsToUI() {
   dom.quickModelSelect.value = state.settings.model;
   dom.liveEngineSelect.value = state.settings.liveEngine || 'vad';
+  dom.localLiveEngineSelect.value = state.settings.liveEngine || 'vad';
   dom.apiKeyBanner.classList.toggle('hidden', Boolean(state.settings.apiKey));
 
   dom.subtitleDisplay.classList.toggle('hide-orig', !state.settings.showOriginal);
@@ -452,16 +470,33 @@ function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
   saveSubtitleCache();
 }
 
-function appendLiveCue({ original, translation }) {
-  const elapsedSec = Math.max(0, (Date.now() - state.captureStartMs) / 1000);
+function appendLiveCue({ original, translation, startSec = null, endSec = null }) {
+  let start;
+  let end;
+  if (typeof startSec === 'number' && Number.isFinite(startSec)) {
+    start = Math.max(0, startSec);
+    end = typeof endSec === 'number' && endSec > start ? endSec : start + 3.0;
+  } else if (state.mode === 'local') {
+    const cur = Number(dom.nativeVideo.currentTime) || 0;
+    start = Math.max(0, cur - 3.0);
+    end = cur + 1.0;
+  } else {
+    const elapsedSec = Math.max(0, (Date.now() - state.captureStartMs) / 1000);
+    start = Math.max(0, elapsedSec - 3);
+    end = elapsedSec + 2.5;
+  }
+
   const cue = {
-    start: Number(Math.max(0, elapsedSec - 3).toFixed(2)),
-    end: Number((elapsedSec + 2.5).toFixed(2)),
+    start: Number(start.toFixed(2)),
+    end: Number(end.toFixed(2)),
     original: original || '',
     translation: translation || original || '',
   };
   state.cues.push(cue);
-  if (state.cues.length > 600) {
+  if (state.mode === 'local') {
+    state.cues.sort((a, b) => a.start - b.start);
+  }
+  if (state.cues.length > 800) {
     state.cues.shift();
   }
   state.lastTranslatedContext = cue.translation;
@@ -469,6 +504,9 @@ function appendLiveCue({ original, translation }) {
   dom.subZh.textContent = cue.translation;
   dom.subOrig.textContent = cue.original;
   renderTranscriptList(true);
+  if (state.mode === 'local') {
+    saveSubtitleCache();
+  }
 }
 
 function renderTranscriptList(scrollToBottom = false) {
@@ -604,6 +642,7 @@ function syncSubtitleLoop() {
   const nowSec = getCurrentPlayerTime();
   const adjusted = nowSec + state.subtitleOffsetSec;
   const idx = findCueIndexAtTime(adjusted);
+  const isLocalRealtime = state.mode === 'local' && state.localTranslateMode === 'realtime';
 
   if (idx !== state.activeCueIndex) {
     state.activeCueIndex = idx;
@@ -612,7 +651,7 @@ function syncSubtitleLoop() {
       dom.subZh.classList.remove('interim');
       dom.subZh.textContent = cue.translation;
       dom.subOrig.textContent = cue.original;
-    } else {
+    } else if (!isLocalRealtime) {
       const curSeg = getSegmentAtTime(nowSec);
       if (curSeg && curSeg.status === 'active') {
         dom.subZh.classList.add('interim');
@@ -925,6 +964,8 @@ function resetCurrentSession() {
     URL.revokeObjectURL(state.localObjectUrl);
     state.localObjectUrl = '';
   }
+  state.localFile = null;
+  state.localIsAudioOnly = false;
   state.decodedLocalAudio = null;
 
   if (state.ytPlayer && state.ytReady) {
@@ -938,15 +979,20 @@ function resetCurrentSession() {
   dom.nativeVideo.pause();
   dom.nativeVideo.removeAttribute('src');
   dom.nativeVideo.load();
+  dom.nativeVideo.classList.remove('audio-only');
   dom.embedIframe.src = 'about:blank';
 
   dom.emptyStage.classList.add('hidden');
   dom.ytPlayerHost.classList.add('hidden');
+  dom.audioFileBackdrop.classList.add('hidden');
+  dom.audioDisc.classList.remove('playing');
   dom.nativeVideo.classList.add('hidden');
   dom.embedIframe.classList.add('hidden');
   dom.captureStage.classList.add('hidden');
   dom.webpageFallback.classList.add('hidden');
   dom.captureToolbar.classList.add('hidden');
+  dom.localMediaToolbar.classList.add('hidden');
+  dom.localAudioMeterFill.style.width = '0%';
   dom.pretransBarWrap.classList.add('hidden');
   dom.pretransPauseBtn.classList.add('hidden');
   dom.retransChunkBtn.classList.add('hidden');
@@ -1156,52 +1202,290 @@ async function mountDirectOrHlsVideo(parsed) {
   setStatus('ready', `已載入 ${parsed.platformLabel}`);
 }
 
+function isAudioOnlyFilename(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith('audio/')) return true;
+  return /\.(mp3|m4a|wav|flac|ogg|aac|opus|wma)$/i.test(file.name || '');
+}
+
+function updateLocalAudioStageUI(isAudioOnly) {
+  state.localIsAudioOnly = Boolean(isAudioOnly);
+  dom.audioFileBackdrop.classList.toggle('hidden', !state.localIsAudioOnly);
+  dom.nativeVideo.classList.toggle('audio-only', state.localIsAudioOnly);
+  dom.platformBadge.textContent = state.localIsAudioOnly ? '本機音訊檔' : '本機影片檔';
+}
+
+function updateLocalToolbarUI() {
+  const isRealtime = state.localTranslateMode === 'realtime';
+  dom.localTranslateModeSelect.value = state.localTranslateMode;
+  dom.localLiveEngineSelect.value = state.settings.liveEngine || 'vad';
+  dom.localLiveEngineSelect.classList.toggle('hidden', !isRealtime);
+  dom.localRealtimeToggleBtn.classList.toggle('hidden', !isRealtime);
+  dom.localRealtimeToggleBtn.classList.toggle('active', state.localRealtimeEnabled);
+  dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '🎙️ 即時翻譯：開' : '⏸ 即時翻譯：關';
+
+  const isPlaying = !dom.nativeVideo.paused && !dom.nativeVideo.ended;
+  if (!isRealtime) {
+    dom.localLiveDot.classList.toggle('paused', state.pretransPaused);
+    dom.localModeLabel.textContent = '影音檔後台預譯模式';
+  } else if (!state.localRealtimeEnabled) {
+    dom.localLiveDot.classList.add('paused');
+    dom.localModeLabel.textContent = '即時翻譯已暫停';
+  } else if (isPlaying) {
+    dom.localLiveDot.classList.remove('paused');
+    dom.localModeLabel.textContent =
+      state.settings.liveEngine === 'live' ? '🚀 3.8 Live 即時同傳中' : '🎙️ 影音檔即時聽譯中';
+  } else {
+    dom.localLiveDot.classList.add('paused');
+    dom.localModeLabel.textContent = '影音檔即時翻譯就緒（按播放即開始）';
+  }
+}
+
 async function loadLocalVideoFile(file) {
   if (!file) return;
   resetCurrentSession();
   state.mode = 'local';
+  state.localFile = file;
+  state.localTranslateMode = 'realtime';
+  state.localRealtimeEnabled = true;
   state.cacheKey = `local_${file.name}_${file.size}_${state.settings.targetLang}`;
   state.localObjectUrl = URL.createObjectURL(file);
 
+  const audioOnly = isAudioOnlyFilename(file);
   dom.stageMeta.classList.remove('hidden');
   dom.toggleTranscriptBtn.classList.remove('hidden');
-  dom.platformBadge.textContent = '本機影片';
+  dom.localMediaToolbar.classList.remove('hidden');
   dom.videoTitle.textContent = file.name;
+  dom.audioBackdropName.textContent = file.name;
+  dom.audioBackdropSub.textContent = '按下下方播放鍵，立即開始即時語音翻譯';
+  updateLocalAudioStageUI(audioOnly);
+
   dom.nativeVideo.src = state.localObjectUrl;
   dom.nativeVideo.classList.remove('hidden');
+  updateLocalToolbarUI();
 
-  const myToken = state.sessionToken;
-  setStatus('working', '正在解析本機影片音軌以進行後台字幕預譯...');
-  dom.subZh.classList.add('interim');
-  dom.subZh.textContent = '⏳ 正在本機提取音軌，馬上開始背景翻譯字幕...';
-  dom.subOrig.textContent = '你也可以直接按播放先看畫面';
-
+  // Restore any previously translated cues for this exact file
   const cached = loadSubtitleCache(state.cacheKey);
-  if (cached && Array.isArray(cached.cues) && cached.cues.length > 0 && cached.chunkSec === state.settings.chunkSec) {
+  if (cached && Array.isArray(cached.cues) && cached.cues.length > 0) {
     state.cues = cached.cues;
     state.duration = cached.duration || 0;
     if (cached.detectedLang) updateLangBadge(cached.detectedLang);
-    initSegments(state.duration, cached.doneIndices || []);
     renderTranscriptList();
-    showToast(`⚡ 已載入本機影片字幕快取（${state.cues.length} 句）`);
+    showToast(`⚡ 已載入此檔案先前的字幕紀錄（${state.cues.length} 句）`);
   }
 
-  try {
-    const decoded = await decodeLocalMediaAudio(file);
-    if (myToken !== state.sessionToken) return;
-    state.decodedLocalAudio = decoded;
-    state.duration = decoded.duration;
-    if (state.segments.length === 0) initSegments(decoded.duration, []);
-    else rebuildSegmentsPreservingDone();
-    runPreTranslationLoop(myToken);
-  } catch (err) {
-    if (myToken !== state.sessionToken) return;
-    setStatus('ready', err.message);
+  if (!state.settings.apiKey) {
+    setStatus('error', '檔案已載入・請先設定 Gemini API Key 即可開始即時翻譯');
     dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = err.message;
-    dom.subOrig.textContent = '點上方「🖥️ 擷取 Chrome 分頁即時翻」並選取本分頁即可邊播邊翻譯';
-    showToast(err.message, 5000);
+    dom.subZh.textContent = '影音檔已載入！點右上角 ⚙️ 設定 Gemini API Key 後按播放即可即時翻譯';
+    dom.subOrig.textContent = '';
+    dom.apiKeyBanner.classList.remove('hidden');
+    return;
   }
+
+  setStatus('ready', '影音檔已載入・按下播放鍵立即進行即時翻譯');
+  dom.subZh.classList.remove('interim');
+  dom.subZh.textContent = '🎧 影音檔已就緒！按下播放鍵即自動聽譯成中文字幕';
+  dom.subOrig.textContent = '支援任意大小 MP4 / MKV / MP3 / M4A / WAV，免等待；上方也可切換「後台預譯全片」';
+}
+
+function stopLocalRealtimePipeline() {
+  state.liveQueue = [];
+  if (state.audioCapture) {
+    state.audioCapture.stop();
+    state.audioCapture = null;
+  }
+  if (state.liveClient) {
+    state.liveClient.disconnect(true);
+    state.liveClient = null;
+  }
+  dom.localAudioMeterFill.style.width = '0%';
+}
+
+async function startLocalMediaRealtimePipeline() {
+  if (state.mode !== 'local' || state.localTranslateMode !== 'realtime') return;
+  if (!state.localRealtimeEnabled) return;
+  if (!state.settings.apiKey) {
+    showToast('請先設定 Gemini API Key 以啟用即時翻譯');
+    dom.apiKeyBanner.classList.remove('hidden');
+    return;
+  }
+
+  const engine = state.settings.liveEngine || 'vad';
+  dom.localLiveEngineSelect.value = engine;
+  stopLocalRealtimePipeline();
+
+  state.audioCapture = new StreamAudioCapture({
+    vadThreshold: 0.011,
+    silenceMs: 580,
+    maxChunkMs: 6500,
+    minChunkMs: 600,
+    onLevel: (lvl) => {
+      dom.localAudioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
+    },
+    onVadChunk: (chunk) => {
+      if (state.mode !== 'local' || state.localTranslateMode !== 'realtime' || !state.localRealtimeEnabled) return;
+      chunk.mediaEndSec = Number(dom.nativeVideo.currentTime) || 0;
+      enqueueVadTranslation(chunk);
+    },
+    onLivePcm16: (b64) => {
+      if (state.liveClient && state.liveClient.setupDone && !dom.nativeVideo.paused) {
+        state.liveClient.sendAudioChunk(b64);
+      }
+    },
+  });
+
+  if (engine === 'live') {
+    setStatus('working', '正在連線 Gemini 3.8 Live 即時同傳串流...');
+    const client = new VideoLiveTranslator();
+    state.liveClient = client;
+
+    client.onUsage = ({ model, usage }) => recordUsage({ model, usage });
+    client.onPartial = ({ original, translation }) => {
+      if (state.mode !== 'local') return;
+      if (translation) {
+        dom.subZh.classList.add('interim');
+        dom.subZh.textContent = translation;
+      }
+      if (original) {
+        dom.subOrig.textContent = original;
+      }
+    };
+    client.onTurnComplete = ({ original, translation }) => {
+      if (state.mode !== 'local') return;
+      if (translation || original) {
+        appendLiveCue({ original, translation });
+      }
+    };
+    client.onGoAway = () => {
+      if (state.mode === 'local' && state.liveClient === client) {
+        client
+          .connect({
+            apiKey: state.settings.apiKey,
+            model: state.settings.liveModel,
+            targetLang: state.settings.targetLang,
+            glossary: state.settings.glossary,
+            resume: true,
+          })
+          .catch(() => {});
+      }
+    };
+    client.onStateChange = (st, detail) => {
+      if (st === 'ready') {
+        setStatus('live', '🚀 影音檔 3.8 Live 極速同傳進行中');
+        updateLocalToolbarUI();
+      } else if (st === 'closed' && state.mode === 'local' && state.localTranslateMode === 'realtime') {
+        client
+          .connect({
+            apiKey: state.settings.apiKey,
+            model: state.settings.liveModel,
+            targetLang: state.settings.targetLang,
+            glossary: state.settings.glossary,
+            resume: true,
+          })
+          .catch(() => {
+            showToast('Live 連線中斷，已自動切回分段超省即時模式');
+            state.settings.liveEngine = 'vad';
+            saveSettingsToStorage();
+            startLocalMediaRealtimePipeline();
+          });
+      } else if (st === 'error') {
+        setStatus('error', detail || 'Live 串流錯誤');
+      }
+    };
+
+    try {
+      await client.connect({
+        apiKey: state.settings.apiKey,
+        model: state.settings.liveModel,
+        targetLang: state.settings.targetLang,
+        glossary: state.settings.glossary,
+      });
+      await state.audioCapture.startFromMediaElement(dom.nativeVideo, { mode: 'live' });
+      state.audioCapture.setPaused(dom.nativeVideo.paused);
+      updateLocalToolbarUI();
+    } catch (err) {
+      showToast(`3.8 Live 連線失敗（${err.message}），自動切換為分段超省即時模式`, 4500);
+      state.settings.liveEngine = 'vad';
+      saveSettingsToStorage();
+      await startLocalMediaRealtimePipeline();
+    }
+    return;
+  }
+
+  // Default: VAD Chunked Real-Time Translation directly from <video>/<audio>
+  try {
+    await state.audioCapture.startFromMediaElement(dom.nativeVideo, { mode: 'vad' });
+    state.audioCapture.setPaused(dom.nativeVideo.paused);
+    if (!dom.nativeVideo.paused) {
+      setStatus('live', `🎙️ 影音檔即時聽譯中（${state.settings.model}）`);
+    }
+    updateLocalToolbarUI();
+  } catch (err) {
+    setStatus('error', `無法連接影音檔音軌：${err.message}`);
+    showToast(`無法連接影音檔音軌：${err.message}`, 5000);
+  }
+}
+
+async function switchLocalTranslateMode(newMode) {
+  if (state.mode !== 'local' || !state.localFile) return;
+  if (newMode === state.localTranslateMode) return;
+
+  if (newMode === 'realtime') {
+    if (state.pretransAbort) state.pretransAbort.abort();
+    state.pretransRunning = false;
+    state.localTranslateMode = 'realtime';
+    dom.pretransBarWrap.classList.add('hidden');
+    dom.pretransPauseBtn.classList.add('hidden');
+    dom.retransChunkBtn.classList.add('hidden');
+    updateLocalToolbarUI();
+    if (!dom.nativeVideo.paused) {
+      await startLocalMediaRealtimePipeline();
+    } else {
+      setStatus('ready', '已切回即時翻譯模式（按播放即開始）');
+    }
+    showToast('🎙️ 已切換為「邊播邊即時翻譯」模式');
+    return;
+  }
+
+  // Switch to Background Pre-Translation mode
+  stopLocalRealtimePipeline();
+  state.localTranslateMode = 'pretranslate';
+  updateLocalToolbarUI();
+  const myToken = state.sessionToken;
+
+  if (!state.decodedLocalAudio) {
+    setStatus('working', '正在解析本機影音檔音軌以進行後台預譯...');
+    dom.subZh.classList.add('interim');
+    dom.subZh.textContent = '⏳ 正在本機提取音軌，馬上開始背景翻譯整部字幕...';
+    dom.subOrig.textContent = '（若檔案較大，可隨時切回「邊播邊即時翻譯」免等待）';
+
+    try {
+      const decoded = await decodeLocalMediaAudio(state.localFile);
+      if (myToken !== state.sessionToken || state.localTranslateMode !== 'pretranslate') return;
+      state.decodedLocalAudio = decoded;
+      state.duration = decoded.duration;
+    } catch (err) {
+      if (myToken !== state.sessionToken) return;
+      showToast(err.message, 5000);
+      state.localTranslateMode = 'realtime';
+      updateLocalToolbarUI();
+      if (!dom.nativeVideo.paused) {
+        await startLocalMediaRealtimePipeline();
+      }
+      return;
+    }
+  }
+
+  const cached = loadSubtitleCache(state.cacheKey);
+  const doneIndices =
+    cached && cached.chunkSec === state.settings.chunkSec && Array.isArray(cached.doneIndices)
+      ? cached.doneIndices
+      : [];
+  initSegments(state.duration || dom.nativeVideo.duration || 0, doneIndices);
+  state.pretransPaused = false;
+  updatePauseButtonUI();
+  runPreTranslationLoop(myToken);
 }
 
 function loadScriptOnce(src) {
@@ -1436,8 +1720,14 @@ function enqueueVadTranslation(chunk) {
 }
 
 async function drainVadQueue() {
-  if (state.liveInFlight >= 2 || state.liveQueue.length === 0 || state.mode !== 'capture') return;
+  const isRealtimeActive =
+    state.mode === 'capture' ||
+    (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled);
+  if (state.liveInFlight >= 2 || state.liveQueue.length === 0 || !isRealtimeActive) return;
+
   const chunk = state.liveQueue.shift();
+  const activeMode = state.mode;
+  const myToken = state.sessionToken;
   state.liveInFlight += 1;
 
   try {
@@ -1450,13 +1740,19 @@ async function drainVadQueue() {
       glossary: state.settings.glossary,
       previousContext: state.lastTranslatedContext,
     });
-    if (state.mode !== 'capture') return;
+    if (myToken !== state.sessionToken || state.mode !== activeMode) return;
     if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
     if (res.hasSpeech && (res.translation || res.original)) {
-      appendLiveCue({ original: res.original, translation: res.translation });
+      if (activeMode === 'local' && typeof chunk.mediaEndSec === 'number') {
+        const endSec = chunk.mediaEndSec;
+        const startSec = Math.max(0, endSec - (chunk.durationSec || 3));
+        appendLiveCue({ original: res.original, translation: res.translation, startSec, endSec });
+      } else {
+        appendLiveCue({ original: res.original, translation: res.translation });
+      }
     }
   } catch (err) {
-    if (state.mode === 'capture') {
+    if (myToken === state.sessionToken && state.mode === activeMode) {
       setStatus('error', `即時翻譯錯誤：${redactSecrets(err.message)}`);
     }
   } finally {
@@ -1669,15 +1965,24 @@ function saveSettingsFromModal() {
   closeSettingsModal();
   showToast('✅ 設定已儲存');
 
-  // If a YouTube/local video was waiting for API key, kick off pre-translation immediately!
-  if (state.settings.apiKey && (state.mode === 'youtube' || state.mode === 'local')) {
-    if (prevLang !== state.settings.targetLang || prevChunk !== state.settings.chunkSec) {
-      state.cues = [];
-      initSegments(state.duration, []);
-      renderTranscriptList();
-    }
-    if (!state.pretransRunning && !state.pretransPaused) {
-      runPreTranslationLoop(state.sessionToken);
+  // If a YouTube/local video was waiting for API key, kick off translation immediately!
+  if (state.settings.apiKey) {
+    if (state.mode === 'youtube' || (state.mode === 'local' && state.localTranslateMode === 'pretranslate')) {
+      if (prevLang !== state.settings.targetLang || prevChunk !== state.settings.chunkSec) {
+        state.cues = [];
+        initSegments(state.duration, []);
+        renderTranscriptList();
+      }
+      if (!state.pretransRunning && !state.pretransPaused) {
+        runPreTranslationLoop(state.sessionToken);
+      }
+    } else if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
+      if (!dom.nativeVideo.paused) {
+        startLocalMediaRealtimePipeline();
+      } else {
+        setStatus('ready', '影音檔已載入・按下播放鍵立即進行即時翻譯');
+        dom.subZh.textContent = '🎧 已設定金鑰！按下播放鍵即自動即時翻譯成中文字幕';
+      }
     }
   }
 }
@@ -1717,20 +2022,122 @@ function bindEvents() {
   dom.fallbackCaptureBtn.addEventListener('click', () => startTabCapture());
 
   dom.localFileBtn.addEventListener('click', () => dom.localFileInput.click());
+  dom.localChangeFileBtn.addEventListener('click', () => dom.localFileInput.click());
   dom.localFileInput.addEventListener('change', (ev) => {
     const file = ev.target.files?.[0];
     if (file) loadLocalVideoFile(file);
     dom.localFileInput.value = '';
   });
 
-  // Drag & drop local video file anywhere onto the viewport
-  dom.videoViewport.addEventListener('dragover', (ev) => {
-    ev.preventDefault();
+  // Local media player lifecycle -> automatic live audio translation on Play/Pause/Seek!
+  dom.nativeVideo.addEventListener('loadedmetadata', () => {
+    if (state.mode !== 'local') return;
+    if (Number.isFinite(dom.nativeVideo.duration) && dom.nativeVideo.duration > 0) {
+      state.duration = dom.nativeVideo.duration;
+    }
+    if (dom.nativeVideo.videoWidth === 0) {
+      updateLocalAudioStageUI(true);
+    }
   });
-  dom.videoViewport.addEventListener('drop', (ev) => {
-    ev.preventDefault();
+
+  dom.nativeVideo.addEventListener('play', async () => {
+    if (state.mode !== 'local') return;
+    dom.audioDisc.classList.add('playing');
+    dom.audioBackdropSub.textContent =
+      state.localTranslateMode === 'realtime' ? '🎙️ 播放中・即時語音翻譯進行中...' : '⚡ 播放中・背景預譯字幕同步中';
+
+    if (state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
+      if (!state.audioCapture) {
+        await startLocalMediaRealtimePipeline();
+      } else {
+        await state.audioCapture.resumeContext();
+        state.audioCapture.setPaused(false);
+        setStatus(
+          'live',
+          state.settings.liveEngine === 'live'
+            ? '🚀 影音檔 3.8 Live 極速同傳進行中'
+            : `🎙️ 影音檔即時聽譯中（${state.settings.model}）`
+        );
+      }
+    }
+    updateLocalToolbarUI();
+  });
+
+  dom.nativeVideo.addEventListener('pause', () => {
+    if (state.mode !== 'local') return;
+    dom.audioDisc.classList.remove('playing');
+    if (state.localTranslateMode === 'realtime') {
+      state.audioCapture?.setPaused(true, { flush: true });
+      dom.audioBackdropSub.textContent = '⏸ 已暫停播放（靜止不消耗 API 額度）';
+      setStatus('ready', '已暫停播放（再按播放即繼續即時翻譯）');
+    }
+    updateLocalToolbarUI();
+  });
+
+  dom.nativeVideo.addEventListener('seeking', () => {
+    if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
+      state.audioCapture?.clearBuffers();
+    }
+  });
+
+  dom.nativeVideo.addEventListener('ended', () => {
+    if (state.mode !== 'local') return;
+    dom.audioDisc.classList.remove('playing');
+    if (state.localTranslateMode === 'realtime') {
+      state.audioCapture?.setPaused(true, { flush: true });
+      dom.audioBackdropSub.textContent = '✅ 播放結束（可點右下角「⬇ .SRT」下載字幕檔）';
+      setStatus('ready', `播放結束・共即時翻譯 ${state.cues.length} 句字幕`);
+    }
+    updateLocalToolbarUI();
+  });
+
+  dom.localTranslateModeSelect.addEventListener('change', () => {
+    switchLocalTranslateMode(dom.localTranslateModeSelect.value);
+  });
+
+  dom.localLiveEngineSelect.addEventListener('change', () => {
+    state.settings.liveEngine = dom.localLiveEngineSelect.value;
+    dom.liveEngineSelect.value = state.settings.liveEngine;
+    saveSettingsToStorage();
+    if (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
+      startLocalMediaRealtimePipeline();
+    }
+  });
+
+  dom.localRealtimeToggleBtn.addEventListener('click', async () => {
+    state.localRealtimeEnabled = !state.localRealtimeEnabled;
+    if (!state.localRealtimeEnabled) {
+      stopLocalRealtimePipeline();
+      setStatus('ready', '已暫停本機影音檔即時翻譯');
+    } else if (!dom.nativeVideo.paused) {
+      await startLocalMediaRealtimePipeline();
+    }
+    updateLocalToolbarUI();
+  });
+
+  // Drag & drop local video/audio file anywhere onto the page
+  const isMediaFile = (file) =>
+    file &&
+    (file.type.startsWith('video/') ||
+      file.type.startsWith('audio/') ||
+      /\.(mp4|mkv|webm|mov|avi|m4v|mp3|m4a|wav|flac|ogg|aac)$/i.test(file.name || ''));
+
+  document.addEventListener('dragover', (ev) => {
+    if (ev.dataTransfer?.types?.includes('Files')) {
+      ev.preventDefault();
+      dom.videoViewport.classList.add('drag-over');
+    }
+  });
+  document.addEventListener('dragleave', (ev) => {
+    if (ev.relatedTarget === null) {
+      dom.videoViewport.classList.remove('drag-over');
+    }
+  });
+  document.addEventListener('drop', (ev) => {
+    dom.videoViewport.classList.remove('drag-over');
     const file = ev.dataTransfer?.files?.[0];
-    if (file && (file.type.startsWith('video/') || file.type.startsWith('audio/'))) {
+    if (isMediaFile(file)) {
+      ev.preventDefault();
       loadLocalVideoFile(file);
     }
   });
