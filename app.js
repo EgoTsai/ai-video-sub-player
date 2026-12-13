@@ -1,0 +1,1978 @@
+/**
+ * app.js — Main Controller for 影譯字幕 (AI Video Sub Player)
+ */
+
+import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.0.0';
+import {
+  USD_TO_TWD,
+  TARGET_LANGUAGES,
+  calculateUsageCostUsd,
+  setUsageObserver,
+  translateYouTubeSegment,
+  translateAudioSegmentWithTimestamps,
+  translateLiveAudioUtterance,
+  testGeminiApiKey,
+  redactSecrets,
+} from './gemini-client.js?v=1.0.0';
+import {
+  StreamAudioCapture,
+  decodeLocalMediaAudio,
+  sliceLocalAudioToWavBase64,
+} from './audio-capture.js?v=1.0.0';
+import { VideoLiveTranslator } from './live-ws.js?v=1.0.0';
+
+// ============================================================================
+// Constants & Default Settings
+// ============================================================================
+
+const STORAGE_KEYS = {
+  settings: 'vs_settings_v1',
+  usage: 'vs_usage_v1',
+  cacheIndex: 'vs_sub_cache_index_v1',
+  cachePrefix: 'vs_sub_cache_',
+  // Read-only auto-import from sibling app EgoTsai/personal-translator-pwa on same origin
+  translatorPwaSettings: 'pt_settings_v1',
+};
+
+const FONT_SIZES = ['sm', 'md', 'lg', 'xl'];
+
+const LANG_LABEL_MAP = {
+  ja: '日',
+  jp: '日',
+  en: '英',
+  ko: '韓',
+  kr: '韓',
+  zh: '中',
+  yue: '粵',
+  fr: '法',
+  de: '德',
+  es: '西',
+  sv: '瑞',
+  th: '泰',
+  vi: '越',
+  it: '義',
+};
+
+const DEFAULT_SETTINGS = {
+  apiKey: '',
+  model: 'gemini-3.5-flash-lite',
+  liveModel: 'gemini-3.8-live',
+  liveEngine: 'vad', // 'vad' | 'live'
+  targetLang: 'zh-TW',
+  chunkSec: 120,
+  prefetchMode: 'ahead3', // 'ahead3' | 'full' | 'manual'
+  glossary: '',
+  showOriginal: true,
+  overlaySubtitles: false,
+  fontSizeIndex: 1, // 'md'
+};
+
+// ============================================================================
+// App State
+// ============================================================================
+
+const state = {
+  settings: { ...DEFAULT_SETTINGS },
+  usage: { monthKey: '', calls: 0, usd: 0 },
+
+  // Active video session
+  mode: 'empty', // 'empty' | 'youtube' | 'local' | 'direct' | 'hls' | 'embed' | 'capture' | 'webpage'
+  source: null,
+  cacheKey: '',
+  duration: 0,
+  cues: [], // sorted [{ start, end, original, translation }]
+  activeCueIndex: -1,
+  subtitleOffsetSec: 0,
+  detectedLang: '',
+
+  // Players
+  ytPlayer: null,
+  ytReady: false,
+  hlsInstance: null,
+  localObjectUrl: '',
+  decodedLocalAudio: null,
+
+  // Background pre-translation queue
+  segments: [], // [{ index, start, end, status: 'pending'|'active'|'done'|'error' }]
+  pretransPaused: false,
+  pretransRunning: false,
+  pretransAbort: null,
+  sessionToken: 0,
+  lastTranslatedContext: '',
+
+  // Tab Capture & Live translation
+  captureStream: null,
+  audioCapture: null,
+  liveClient: null,
+  captureStartMs: 0,
+  liveInFlight: 0,
+  liveQueue: [],
+  pendingCrop: null, // { x, y, w, h } normalized 0..1
+  activeCrop: null,
+  cropMode: false,
+
+  // Sync timer
+  syncTimer: null,
+};
+
+// ============================================================================
+// DOM References
+// ============================================================================
+
+const $ = (id) => document.getElementById(id);
+
+const dom = {
+  statusDot: $('statusDot'),
+  statusText: $('statusText'),
+  quickModelSelect: $('quickModelSelect'),
+  costPillBtn: $('costPillBtn'),
+  bookmarkletBtn: $('bookmarkletBtn'),
+  settingsBtn: $('settingsBtn'),
+
+  urlForm: $('urlForm'),
+  videoUrlInput: $('videoUrlInput'),
+  clearUrlBtn: $('clearUrlBtn'),
+  loadUrlBtn: $('loadUrlBtn'),
+  tabCaptureBtn: $('tabCaptureBtn'),
+  localFileBtn: $('localFileBtn'),
+  localFileInput: $('localFileInput'),
+
+  apiKeyBanner: $('apiKeyBanner'),
+  openSettingsFromBannerBtn: $('openSettingsFromBannerBtn'),
+
+  workspace: $('workspace'),
+  playerStage: $('playerStage'),
+  stageMeta: $('stageMeta'),
+  platformBadge: $('platformBadge'),
+  videoTitle: $('videoTitle'),
+  detectedLangBadge: $('detectedLangBadge'),
+  toggleTranscriptBtn: $('toggleTranscriptBtn'),
+
+  captureToolbar: $('captureToolbar'),
+  audioMeterFill: $('audioMeterFill'),
+  liveEngineSelect: $('liveEngineSelect'),
+  cropToggleBtn: $('cropToggleBtn'),
+  resetCropBtn: $('resetCropBtn'),
+  stopCaptureBtn: $('stopCaptureBtn'),
+
+  videoViewport: $('videoViewport'),
+  emptyStage: $('emptyStage'),
+  ytPlayerHost: $('ytPlayerHost'),
+  nativeVideo: $('nativeVideo'),
+  embedIframe: $('embedIframe'),
+  captureStage: $('captureStage'),
+  captureVideoWrap: $('captureVideoWrap'),
+  captureVideo: $('captureVideo'),
+  cropOverlay: $('cropOverlay'),
+  cropSelectionBox: $('cropSelectionBox'),
+  webpageFallback: $('webpageFallback'),
+  webpageFallbackDesc: $('webpageFallbackDesc'),
+  openOriginalPageLink: $('openOriginalPageLink'),
+  fallbackCaptureBtn: $('fallbackCaptureBtn'),
+
+  subtitleDock: $('subtitleDock'),
+  pretransBarWrap: $('pretransBarWrap'),
+  pretransStatusText: $('pretransStatusText'),
+  pretransCountText: $('pretransCountText'),
+  segmentTrack: $('segmentTrack'),
+  subtitleDisplay: $('subtitleDisplay'),
+  subZh: $('subZh'),
+  subOrig: $('subOrig'),
+
+  toggleOrigBtn: $('toggleOrigBtn'),
+  toggleOverlayBtn: $('toggleOverlayBtn'),
+  fontDecBtn: $('fontDecBtn'),
+  fontIncBtn: $('fontIncBtn'),
+  offsetMinusBtn: $('offsetMinusBtn'),
+  offsetResetBtn: $('offsetResetBtn'),
+  offsetPlusBtn: $('offsetPlusBtn'),
+  pretransPauseBtn: $('pretransPauseBtn'),
+  retransChunkBtn: $('retransChunkBtn'),
+  exportSrtBtn: $('exportSrtBtn'),
+  fullscreenBtn: $('fullscreenBtn'),
+
+  transcriptPanel: $('transcriptPanel'),
+  cueCountBadge: $('cueCountBadge'),
+  copyTranscriptBtn: $('copyTranscriptBtn'),
+  clearCacheBtn: $('clearCacheBtn'),
+  transcriptSearch: $('transcriptSearch'),
+  transcriptList: $('transcriptList'),
+
+  settingsModal: $('settingsModal'),
+  closeSettingsBtn: $('closeSettingsBtn'),
+  cancelSettingsBtn: $('cancelSettingsBtn'),
+  saveSettingsBtn: $('saveSettingsBtn'),
+  apiKeyInput: $('apiKeyInput'),
+  toggleKeyVisibilityBtn: $('toggleKeyVisibilityBtn'),
+  testKeyBtn: $('testKeyBtn'),
+  apiKeyTestStatus: $('apiKeyTestStatus'),
+  settingsModelSelect: $('settingsModelSelect'),
+  settingsTargetLang: $('settingsTargetLang'),
+  settingsChunkSec: $('settingsChunkSec'),
+  settingsPrefetchMode: $('settingsPrefetchMode'),
+  settingsGlossary: $('settingsGlossary'),
+  usageStatsText: $('usageStatsText'),
+  resetUsageBtn: $('resetUsageBtn'),
+
+  bookmarkletModal: $('bookmarkletModal'),
+  closeBookmarkletBtn: $('closeBookmarkletBtn'),
+  doneBookmarkletBtn: $('doneBookmarkletBtn'),
+  bookmarkletDragLink: $('bookmarkletDragLink'),
+  copyBookmarkletBtn: $('copyBookmarkletBtn'),
+
+  toast: $('toast'),
+};
+
+// ============================================================================
+// Utilities
+// ============================================================================
+
+let toastTimer = null;
+function showToast(message, durationMs = 3200) {
+  dom.toast.textContent = message;
+  dom.toast.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    dom.toast.classList.add('hidden');
+  }, durationMs);
+}
+
+function setStatus(kind, text) {
+  dom.statusDot.className = `status-dot ${kind}`;
+  dom.statusText.textContent = text;
+}
+
+function formatTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function formatSrtTimestamp(sec) {
+  const msTotal = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+  const h = Math.floor(msTotal / 3600000);
+  const m = Math.floor((msTotal % 3600000) / 60000);
+  const s = Math.floor((msTotal % 60000) / 1000);
+  const ms = msTotal % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function currentMonthKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function updateLangBadge(code) {
+  if (!code) return;
+  state.detectedLang = code;
+  const src = LANG_LABEL_MAP[code.slice(0, 2)] || code.toUpperCase();
+  const dst = state.settings.targetLang === 'en' ? '英' : '中';
+  dom.detectedLangBadge.textContent = `${src} → ${dst}`;
+  dom.detectedLangBadge.classList.remove('hidden');
+}
+
+// ============================================================================
+// Persistence (Settings, Usage, Subtitle Cache)
+// ============================================================================
+
+function loadSettings() {
+  let saved = {};
+  try {
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.settings) || '{}') || {};
+  } catch {
+    saved = {};
+  }
+  state.settings = { ...DEFAULT_SETTINGS, ...saved };
+
+  // Auto-import Gemini API Key from sibling app `personal-translator-pwa` on same origin!
+  if (!state.settings.apiKey) {
+    try {
+      const sibling = JSON.parse(localStorage.getItem(STORAGE_KEYS.translatorPwaSettings) || '{}');
+      if (sibling && typeof sibling.apiKey === 'string' && sibling.apiKey.trim()) {
+        state.settings.apiKey = sibling.apiKey.trim();
+        saveSettingsToStorage();
+        setTimeout(() => showToast('✨ 已自動沿用「隨身口譯官」的 Gemini API Key！', 4000), 500);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  applySettingsToUI();
+}
+
+function saveSettingsToStorage() {
+  try {
+    localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(state.settings));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+function applySettingsToUI() {
+  dom.quickModelSelect.value = state.settings.model;
+  dom.liveEngineSelect.value = state.settings.liveEngine || 'vad';
+  dom.apiKeyBanner.classList.toggle('hidden', Boolean(state.settings.apiKey));
+
+  dom.subtitleDisplay.classList.toggle('hide-orig', !state.settings.showOriginal);
+  dom.toggleOrigBtn.classList.toggle('active', state.settings.showOriginal);
+
+  dom.playerStage.classList.toggle('overlay-subtitles', state.settings.overlaySubtitles);
+  dom.toggleOverlayBtn.classList.toggle('active', state.settings.overlaySubtitles);
+  dom.toggleOverlayBtn.textContent = state.settings.overlaySubtitles ? '位置：畫面內' : '位置：下方';
+
+  FONT_SIZES.forEach((sz) => dom.subtitleDisplay.classList.remove(`size-${sz}`));
+  const szName = FONT_SIZES[Math.max(0, Math.min(FONT_SIZES.length - 1, state.settings.fontSizeIndex))];
+  dom.subtitleDisplay.classList.add(`size-${szName}`);
+}
+
+function loadUsage() {
+  const mk = currentMonthKey();
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.usage) || '{}');
+    if (raw && raw.monthKey === mk) {
+      state.usage = {
+        monthKey: mk,
+        calls: Number(raw.calls) || 0,
+        usd: Number(raw.usd) || 0,
+      };
+    } else {
+      state.usage = { monthKey: mk, calls: 0, usd: 0 };
+    }
+  } catch {
+    state.usage = { monthKey: mk, calls: 0, usd: 0 };
+  }
+  renderUsage();
+}
+
+function recordUsage({ model, usage }) {
+  const mk = currentMonthKey();
+  if (state.usage.monthKey !== mk) {
+    state.usage = { monthKey: mk, calls: 0, usd: 0 };
+  }
+  const cost = calculateUsageCostUsd(model, usage);
+  state.usage.calls += 1;
+  state.usage.usd += cost;
+  try {
+    localStorage.setItem(STORAGE_KEYS.usage, JSON.stringify(state.usage));
+  } catch {
+    // ignore
+  }
+  renderUsage();
+}
+
+function renderUsage() {
+  const twd = state.usage.usd * USD_TO_TWD;
+  dom.costPillBtn.textContent = `本月 NT$${twd.toFixed(1)}`;
+  dom.usageStatsText.textContent = `本月已呼叫 ${state.usage.calls} 次 · 估算花費 $${state.usage.usd.toFixed(4)}（約 NT$${twd.toFixed(1)}）`;
+}
+
+function saveSubtitleCache() {
+  if (!state.cacheKey || state.cues.length === 0) return;
+  try {
+    const doneIndices = state.segments.filter((s) => s.status === 'done').map((s) => s.index);
+    const payload = {
+      updatedAt: Date.now(),
+      duration: state.duration,
+      chunkSec: state.settings.chunkSec,
+      detectedLang: state.detectedLang,
+      doneIndices,
+      cues: state.cues,
+    };
+    localStorage.setItem(STORAGE_KEYS.cachePrefix + state.cacheKey, JSON.stringify(payload));
+
+    // Maintain LRU index (max 15 videos)
+    let idx = [];
+    try {
+      idx = JSON.parse(localStorage.getItem(STORAGE_KEYS.cacheIndex) || '[]');
+      if (!Array.isArray(idx)) idx = [];
+    } catch {
+      idx = [];
+    }
+    idx = idx.filter((k) => k !== state.cacheKey);
+    idx.unshift(state.cacheKey);
+    while (idx.length > 15) {
+      const oldest = idx.pop();
+      localStorage.removeItem(STORAGE_KEYS.cachePrefix + oldest);
+    }
+    localStorage.setItem(STORAGE_KEYS.cacheIndex, JSON.stringify(idx));
+  } catch {
+    // ignore storage full
+  }
+}
+
+function loadSubtitleCache(cacheKey) {
+  if (!cacheKey) return null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.cachePrefix + cacheKey);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================================
+// Subtitle Merging, Active Sync & Transcript Rendering
+// ============================================================================
+
+function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
+  // Replace cues strictly inside [rangeStart, rangeEnd) to allow clean re-translation
+  const kept = state.cues.filter((c) => c.start < rangeStart - 0.1 || c.start >= rangeEnd - 0.1);
+  const combined = kept.concat(newCues);
+  combined.sort((a, b) => a.start - b.start);
+
+  // Deduplicate overlapping boundary lines within 1.4s with same/similar translation
+  const deduped = [];
+  for (const c of combined) {
+    const prev = deduped[deduped.length - 1];
+    if (
+      prev &&
+      Math.abs(c.start - prev.start) < 1.4 &&
+      (c.translation === prev.translation || (c.original && c.original === prev.original))
+    ) {
+      continue;
+    }
+    deduped.push(c);
+  }
+
+  state.cues = deduped;
+  if (newCues.length > 0) {
+    state.lastTranslatedContext = newCues
+      .slice(-2)
+      .map((c) => c.translation)
+      .join(' ');
+  }
+  renderTranscriptList();
+  saveSubtitleCache();
+}
+
+function appendLiveCue({ original, translation }) {
+  const elapsedSec = Math.max(0, (Date.now() - state.captureStartMs) / 1000);
+  const cue = {
+    start: Number(Math.max(0, elapsedSec - 3).toFixed(2)),
+    end: Number((elapsedSec + 2.5).toFixed(2)),
+    original: original || '',
+    translation: translation || original || '',
+  };
+  state.cues.push(cue);
+  if (state.cues.length > 600) {
+    state.cues.shift();
+  }
+  state.lastTranslatedContext = cue.translation;
+  dom.subZh.classList.remove('interim');
+  dom.subZh.textContent = cue.translation;
+  dom.subOrig.textContent = cue.original;
+  renderTranscriptList(true);
+}
+
+function renderTranscriptList(scrollToBottom = false) {
+  const query = (dom.transcriptSearch.value || '').trim().toLowerCase();
+  const total = state.cues.length;
+  dom.cueCountBadge.textContent = `${total} 句`;
+
+  if (total === 0) {
+    dom.transcriptList.innerHTML =
+      '<div class="transcript-empty">載入影片後，已翻譯的雙語字幕會即時列在這裡。<br />點擊任一句即可跳轉到該秒數！</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  let shown = 0;
+
+  for (let i = 0; i < total; i++) {
+    const c = state.cues[i];
+    if (
+      query &&
+      !c.translation.toLowerCase().includes(query) &&
+      !c.original.toLowerCase().includes(query)
+    ) {
+      continue;
+    }
+    shown++;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cue-item' + (i === state.activeCueIndex ? ' active' : '');
+    btn.dataset.index = String(i);
+    btn.dataset.start = String(c.start);
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'cue-time';
+    timeEl.textContent = formatTime(c.start);
+
+    const zhEl = document.createElement('div');
+    zhEl.className = 'cue-zh';
+    zhEl.textContent = c.translation;
+
+    btn.appendChild(timeEl);
+    btn.appendChild(zhEl);
+
+    if (c.original) {
+      const origEl = document.createElement('div');
+      origEl.className = 'cue-orig';
+      origEl.textContent = c.original;
+      btn.appendChild(origEl);
+    }
+
+    btn.addEventListener('click', () => seekPlayerTo(c.start));
+    frag.appendChild(btn);
+  }
+
+  dom.transcriptList.innerHTML = '';
+  if (shown === 0) {
+    dom.transcriptList.innerHTML = '<div class="transcript-empty">找不到符合關鍵字的字幕</div>';
+  } else {
+    dom.transcriptList.appendChild(frag);
+    if (scrollToBottom) {
+      dom.transcriptList.scrollTop = dom.transcriptList.scrollHeight;
+    }
+  }
+}
+
+function getCurrentPlayerTime() {
+  if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
+    try {
+      return Number(state.ytPlayer.getCurrentTime()) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls') {
+    return Number(dom.nativeVideo.currentTime) || 0;
+  }
+  return 0;
+}
+
+function seekPlayerTo(seconds) {
+  const target = Math.max(0, Number(seconds) || 0);
+  if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
+    state.ytPlayer.seekTo(target, true);
+    state.ytPlayer.playVideo();
+    prioritizeChunkForTime(target);
+  } else if (state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls') {
+    dom.nativeVideo.currentTime = target;
+    dom.nativeVideo.play().catch(() => {});
+    prioritizeChunkForTime(target);
+  }
+}
+
+function findCueIndexAtTime(t) {
+  const cues = state.cues;
+  if (cues.length === 0) return -1;
+  // Binary search for last cue with start <= t
+  let lo = 0;
+  let hi = cues.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cues[mid].start <= t) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate !== -1 && t <= cues[candidate].end + 0.35) {
+    return candidate;
+  }
+  return -1;
+}
+
+function syncSubtitleLoop() {
+  if (state.mode !== 'youtube' && state.mode !== 'local' && state.mode !== 'direct' && state.mode !== 'hls') {
+    return;
+  }
+
+  // Late-resolve YouTube duration if it wasn't available onReady
+  if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
+    try {
+      const d = Number(state.ytPlayer.getDuration()) || 0;
+      if (d > 0 && Math.abs(d - state.duration) > 3) {
+        state.duration = d;
+        rebuildSegmentsPreservingDone();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const nowSec = getCurrentPlayerTime();
+  const adjusted = nowSec + state.subtitleOffsetSec;
+  const idx = findCueIndexAtTime(adjusted);
+
+  if (idx !== state.activeCueIndex) {
+    state.activeCueIndex = idx;
+    if (idx !== -1) {
+      const cue = state.cues[idx];
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = cue.translation;
+      dom.subOrig.textContent = cue.original;
+    } else {
+      const curSeg = getSegmentAtTime(nowSec);
+      if (curSeg && curSeg.status === 'active') {
+        dom.subZh.classList.add('interim');
+        dom.subZh.textContent = `⏳ AI 正在翻譯此段語音（${formatTime(curSeg.start)}–${formatTime(curSeg.end)}）...`;
+        dom.subOrig.textContent = '完成後字幕將自動同步顯示';
+      } else if (curSeg && curSeg.status === 'done') {
+        dom.subZh.classList.remove('interim');
+        dom.subZh.textContent = '';
+        dom.subOrig.textContent = '';
+      }
+    }
+
+    // Highlight active item in sidebar without rebuilding DOM
+    const prevEl = dom.transcriptList.querySelector('.cue-item.active');
+    if (prevEl) prevEl.classList.remove('active');
+    if (idx !== -1) {
+      const nextEl = dom.transcriptList.querySelector(`.cue-item[data-index="${idx}"]`);
+      if (nextEl) {
+        nextEl.classList.add('active');
+        nextEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }
+
+  // Ensure upcoming chunks stay queued if user scrubbed ahead
+  if (!state.pretransPaused && !state.pretransRunning && state.segments.length > 0) {
+    const nextIdx = pickNextSegmentToTranslate(nowSec);
+    if (nextIdx !== -1) {
+      runPreTranslationLoop(state.sessionToken);
+    }
+  }
+}
+
+// ============================================================================
+// Progressive Background Pre-Translation Scheduler
+// ============================================================================
+
+function initSegments(durationSec, cachedDoneIndices = [], statusMap = null) {
+  const chunkSec = Number(state.settings.chunkSec) || 120;
+  // If duration not yet known (e.g., before YT metadata), assume 6 chunks initially and grow/trim once known
+  const effectiveDur = durationSec > 0 ? durationSec : chunkSec * 6;
+  const count = Math.max(1, Math.ceil(effectiveDur / chunkSec));
+  const doneSet = new Set(cachedDoneIndices);
+
+  state.segments = [];
+  for (let i = 0; i < count; i++) {
+    const start = i * chunkSec;
+    const end = durationSec > 0 ? Math.min(durationSec, (i + 1) * chunkSec) : (i + 1) * chunkSec;
+    const preserved = statusMap ? statusMap.get(i) : null;
+    state.segments.push({
+      index: i,
+      start,
+      end,
+      status: preserved || (doneSet.has(i) ? 'done' : 'pending'),
+    });
+  }
+  renderSegmentTrack();
+}
+
+function rebuildSegmentsPreservingDone() {
+  const statusMap = new Map();
+  for (const s of state.segments) {
+    if (s.status === 'done' || s.status === 'active' || s.status === 'error') {
+      statusMap.set(s.index, s.status);
+    }
+  }
+  initSegments(state.duration, [], statusMap);
+}
+
+function getSegmentAtTime(sec) {
+  const chunkSec = Number(state.settings.chunkSec) || 120;
+  const idx = Math.floor(Math.max(0, sec) / chunkSec);
+  return state.segments[idx] || null;
+}
+
+function renderSegmentTrack() {
+  if (state.segments.length === 0) {
+    dom.pretransBarWrap.classList.add('hidden');
+    return;
+  }
+  dom.pretransBarWrap.classList.remove('hidden');
+
+  const doneCount = state.segments.filter((s) => s.status === 'done').length;
+  dom.pretransCountText.textContent = `${doneCount}/${state.segments.length} 段`;
+
+  const frag = document.createDocumentFragment();
+  for (const seg of state.segments) {
+    const pill = document.createElement('div');
+    pill.className = `seg-pill ${seg.status}`;
+    const label =
+      seg.status === 'done'
+        ? '已預譯'
+        : seg.status === 'active'
+          ? '翻譯中'
+          : seg.status === 'error'
+            ? '失敗（點擊重試）'
+            : '待預譯';
+    pill.title = `${formatTime(seg.start)}–${formatTime(seg.end)}：${label}`;
+    pill.addEventListener('click', () => {
+      if (seg.status === 'error') {
+        seg.status = 'pending';
+      }
+      seekPlayerTo(seg.start);
+      prioritizeChunkForTime(seg.start);
+    });
+    frag.appendChild(pill);
+  }
+  dom.segmentTrack.innerHTML = '';
+  dom.segmentTrack.appendChild(frag);
+}
+
+function pickNextSegmentToTranslate(playheadSec) {
+  if (state.segments.length === 0) return -1;
+  const chunkSec = Number(state.settings.chunkSec) || 120;
+  const curIdx = Math.min(state.segments.length - 1, Math.floor(Math.max(0, playheadSec) / chunkSec));
+  const mode = state.settings.prefetchMode || 'ahead3';
+
+  // Always prioritize current playhead chunk first!
+  if (state.segments[curIdx] && state.segments[curIdx].status === 'pending') {
+    return curIdx;
+  }
+  if (mode === 'manual') {
+    return -1;
+  }
+
+  const maxAhead = mode === 'full' ? state.segments.length : curIdx + 4;
+  for (let i = curIdx + 1; i < Math.min(state.segments.length, maxAhead); i++) {
+    if (state.segments[i].status === 'pending') return i;
+  }
+  if (mode === 'full') {
+    for (let i = 0; i < curIdx; i++) {
+      if (state.segments[i].status === 'pending') return i;
+    }
+  }
+  return -1;
+}
+
+function prioritizeChunkForTime(sec) {
+  if (state.pretransPaused || !state.settings.apiKey) return;
+  const seg = getSegmentAtTime(sec);
+  if (seg && seg.status === 'pending' && !state.pretransRunning) {
+    runPreTranslationLoop(state.sessionToken);
+  }
+}
+
+async function runPreTranslationLoop(token) {
+  if (state.pretransRunning) return;
+  if (!state.settings.apiKey) {
+    dom.pretransStatusText.textContent = '請先設定 Gemini API Key 以啟用自動翻譯字幕';
+    setStatus('error', '影片已就緒・請設定 Gemini API Key 開始翻譯');
+    if (state.cues.length === 0) {
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = '影片已就緒！點右上角 ⚙️ 貼上 Gemini API Key 即可自動翻譯字幕';
+      dom.subOrig.textContent = '（若已在「隨身口譯官」設定過金鑰，在 GitHub Pages 線上版會自動沿用）';
+    }
+    dom.apiKeyBanner.classList.remove('hidden');
+    return;
+  }
+
+  state.pretransRunning = true;
+  dom.pretransPauseBtn.classList.remove('hidden');
+  dom.retransChunkBtn.classList.remove('hidden');
+
+  while (token === state.sessionToken && !state.pretransPaused) {
+    const playhead = getCurrentPlayerTime();
+    const nextIdx = pickNextSegmentToTranslate(playhead);
+    if (nextIdx === -1) {
+      const allDone = state.segments.every((s) => s.status === 'done');
+      if (allDone) {
+        dom.pretransStatusText.textContent = '✅ 全片雙語字幕預譯完成！可直接點擊右側時間軸跳轉';
+        setStatus('ready', `已翻譯 ${state.cues.length} 句雙語字幕`);
+      } else {
+        dom.pretransStatusText.textContent = '✅ 目前播放區段已預譯完成（繼續播放將自動往後預譯）';
+        setStatus('ready', `已預譯 ${state.segments.filter((s) => s.status === 'done').length}/${state.segments.length} 段`);
+      }
+      break;
+    }
+
+    const seg = state.segments[nextIdx];
+    seg.status = 'active';
+    renderSegmentTrack();
+    dom.pretransStatusText.textContent = `⏳ 正在後台翻譯第 ${nextIdx + 1} 段（${formatTime(seg.start)}–${formatTime(seg.end)}）...`;
+    setStatus('working', `後台翻譯中：${formatTime(seg.start)}–${formatTime(seg.end)}`);
+
+    const controller = new AbortController();
+    state.pretransAbort = controller;
+
+    try {
+      const overlapEnd = state.duration > 0 ? Math.min(state.duration, seg.end + 3) : seg.end + 3;
+      let result;
+
+      if (state.mode === 'youtube' && state.source?.canonicalUrl) {
+        result = await translateYouTubeSegment({
+          apiKey: state.settings.apiKey,
+          model: state.settings.model,
+          youtubeUrl: state.source.canonicalUrl,
+          startSec: seg.start,
+          endSec: overlapEnd,
+          targetLang: state.settings.targetLang,
+          glossary: state.settings.glossary,
+          previousContext: state.lastTranslatedContext,
+          signal: controller.signal,
+        });
+      } else if (state.mode === 'local' && state.decodedLocalAudio) {
+        const wavBase64 = sliceLocalAudioToWavBase64(state.decodedLocalAudio, seg.start, overlapEnd);
+        if (!wavBase64) {
+          result = { endOfVideo: true, cues: [] };
+        } else {
+          result = await translateAudioSegmentWithTimestamps({
+            apiKey: state.settings.apiKey,
+            model: state.settings.model,
+            audioBase64: wavBase64,
+            mimeType: 'audio/wav',
+            startSec: seg.start,
+            endSec: overlapEnd,
+            targetLang: state.settings.targetLang,
+            glossary: state.settings.glossary,
+            previousContext: state.lastTranslatedContext,
+            signal: controller.signal,
+          });
+        }
+      } else {
+        break;
+      }
+
+      if (token !== state.sessionToken) break;
+
+      if (result.endOfVideo) {
+        // Trim remaining placeholder segments past actual video end
+        state.segments = state.segments.slice(0, nextIdx);
+        renderSegmentTrack();
+        break;
+      }
+
+      if (result.detectedLanguage) {
+        updateLangBadge(result.detectedLanguage);
+      }
+
+      if (state.segments[nextIdx]) {
+        state.segments[nextIdx].status = 'done';
+      }
+      mergeCuesIntoState(result.cues, seg.start, seg.end);
+      renderSegmentTrack();
+
+      // Immediately refresh current subtitle display
+      state.activeCueIndex = -1;
+      syncSubtitleLoop();
+    } catch (err) {
+      if (err.name === 'AbortError' || token !== state.sessionToken) {
+        if (state.segments[nextIdx] && state.segments[nextIdx].status === 'active') {
+          state.segments[nextIdx].status = 'pending';
+        }
+        renderSegmentTrack();
+        break;
+      }
+      if (state.segments[nextIdx]) {
+        state.segments[nextIdx].status = 'error';
+      }
+      renderSegmentTrack();
+      const msg = redactSecrets(err.message || '翻譯失敗');
+      dom.pretransStatusText.textContent = `⚠️ 第 ${nextIdx + 1} 段翻譯失敗：${msg}`;
+      setStatus('error', '部分段落翻譯失敗，點擊紅色段落可重試');
+      showToast(`第 ${nextIdx + 1} 段翻譯失敗：${msg}`, 5000);
+
+      // Stop loop on auth/quota error so we don't burn requests
+      if (err.status === 401 || err.status === 403 || err.status === 429) {
+        state.pretransPaused = true;
+        updatePauseButtonUI();
+        break;
+      }
+    } finally {
+      state.pretransAbort = null;
+    }
+  }
+
+  state.pretransRunning = false;
+}
+
+function updatePauseButtonUI() {
+  dom.pretransPauseBtn.textContent = state.pretransPaused ? '▶ 繼續預譯' : '⏸ 暫停預譯';
+  dom.pretransPauseBtn.classList.toggle('active', state.pretransPaused);
+}
+
+// ============================================================================
+// Player Lifecycle & Mode Switching
+// ============================================================================
+
+function resetCurrentSession() {
+  state.sessionToken += 1;
+  if (state.pretransAbort) {
+    state.pretransAbort.abort();
+    state.pretransAbort = null;
+  }
+  state.pretransRunning = false;
+  state.pretransPaused = false;
+  updatePauseButtonUI();
+
+  stopTabCaptureInternal();
+
+  if (state.hlsInstance) {
+    try {
+      state.hlsInstance.destroy();
+    } catch {
+      // ignore
+    }
+    state.hlsInstance = null;
+  }
+
+  if (state.localObjectUrl) {
+    URL.revokeObjectURL(state.localObjectUrl);
+    state.localObjectUrl = '';
+  }
+  state.decodedLocalAudio = null;
+
+  if (state.ytPlayer && state.ytReady) {
+    try {
+      state.ytPlayer.stopVideo();
+    } catch {
+      // ignore
+    }
+  }
+
+  dom.nativeVideo.pause();
+  dom.nativeVideo.removeAttribute('src');
+  dom.nativeVideo.load();
+  dom.embedIframe.src = 'about:blank';
+
+  dom.emptyStage.classList.add('hidden');
+  dom.ytPlayerHost.classList.add('hidden');
+  dom.nativeVideo.classList.add('hidden');
+  dom.embedIframe.classList.add('hidden');
+  dom.captureStage.classList.add('hidden');
+  dom.webpageFallback.classList.add('hidden');
+  dom.captureToolbar.classList.add('hidden');
+  dom.pretransBarWrap.classList.add('hidden');
+  dom.pretransPauseBtn.classList.add('hidden');
+  dom.retransChunkBtn.classList.add('hidden');
+  dom.detectedLangBadge.classList.add('hidden');
+
+  state.cues = [];
+  state.segments = [];
+  state.activeCueIndex = -1;
+  state.duration = 0;
+  state.cacheKey = '';
+  state.detectedLang = '';
+  state.lastTranslatedContext = '';
+  renderTranscriptList();
+}
+
+let ytApiPromise = null;
+function ensureYouTubeIframeAPI() {
+  if (window.YT && typeof window.YT.Player === 'function') {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise((resolve, reject) => {
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (typeof prev === 'function') prev();
+      resolve(window.YT);
+    };
+    const tag = document.createElement('script');
+    tag.src = 'https://www.youtube.com/iframe_api';
+    tag.async = true;
+    tag.onerror = () => reject(new Error('無法載入 YouTube 播放器元件'));
+    document.head.appendChild(tag);
+  });
+  return ytApiPromise;
+}
+
+async function fetchYouTubeTitle(canonicalUrl) {
+  try {
+    const resp = await fetch(`https://noembed.com/embed?url=${encodeURIComponent(canonicalUrl)}`);
+    if (!resp.ok) return '';
+    const data = await resp.json();
+    return String(data.title || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+async function loadFromUrl(rawInput, { providedTitle = '' } = {}) {
+  const parsed = parseVideoSource(rawInput);
+  if (parsed.type === 'empty' || parsed.type === 'invalid') {
+    showToast(parsed.error);
+    return;
+  }
+
+  resetCurrentSession();
+  state.source = parsed;
+  dom.stageMeta.classList.remove('hidden');
+  dom.toggleTranscriptBtn.classList.remove('hidden');
+  dom.platformBadge.textContent = parsed.platformLabel;
+  dom.videoTitle.textContent = providedTitle || parsed.canonicalUrl;
+
+  if (parsed.type === 'youtube') {
+    await mountYouTubePlayer(parsed, providedTitle);
+    return;
+  }
+
+  if (parsed.type === 'direct' || parsed.type === 'hls') {
+    await mountDirectOrHlsVideo(parsed);
+    return;
+  }
+
+  if (parsed.type === 'embed') {
+    state.mode = 'embed';
+    dom.embedIframe.src = parsed.embedUrl;
+    dom.embedIframe.classList.remove('hidden');
+    dom.subZh.textContent = `已鎖定 ${parsed.platformLabel} 主影片！`;
+    dom.subOrig.textContent = '此平台受瀏覽器跨域限制無法直接抽音，請點上方「🖥️ 擷取 Chrome 分頁即時翻」（選目前分頁並勾選音訊）即可開始即時中文字幕！';
+    setStatus('ready', `已載入 ${parsed.platformLabel} 主影片（可搭配分頁擷取即時翻譯）`);
+    return;
+  }
+
+  // Generic webpage -> guide to 1-click Tab Capture + Auto-Crop
+  state.mode = 'webpage';
+  dom.webpageFallback.classList.remove('hidden');
+  dom.openOriginalPageLink.href = parsed.url;
+  dom.webpageFallbackDesc.textContent = state.pendingCrop
+    ? `🎯 書籤工具已鎖定該頁面的最大主影片座標！請點下方「立即擷取分頁」選取原分頁並勾選分頁音訊，系統會自動放大裁切主影片並即時翻譯中文字幕。`
+    : `此網址（${parsed.platformLabel}）受網站安全規則限制無法直接嵌入。請在新分頁播放後，使用本頁「擷取 Chrome 分頁即時翻」並框選鎖定最大主影片！`;
+  dom.subZh.textContent = '請使用「🖥️ 擷取 Chrome 分頁即時翻」觀看此網站並即時上中文字幕';
+  dom.subOrig.textContent = '';
+  setStatus('ready', `已準備分頁擷取模式：${parsed.platformLabel}`);
+}
+
+async function mountYouTubePlayer(parsed, providedTitle) {
+  state.mode = 'youtube';
+  state.cacheKey = `yt_${parsed.videoId}_${state.settings.targetLang}`;
+  dom.ytPlayerHost.classList.remove('hidden');
+
+  setStatus('working', '正在載入 YouTube 主影片...');
+  dom.subZh.classList.add('interim');
+  dom.subZh.textContent = '正在載入影片與準備 AI 字幕翻譯...';
+  dom.subOrig.textContent = '';
+
+  if (!providedTitle) {
+    fetchYouTubeTitle(parsed.canonicalUrl).then((t) => {
+      if (t && state.source?.videoId === parsed.videoId) {
+        dom.videoTitle.textContent = t;
+      }
+    });
+  }
+
+  // Check cached subtitles first!
+  const cached = loadSubtitleCache(state.cacheKey);
+  if (cached && Array.isArray(cached.cues) && cached.cues.length > 0 && cached.chunkSec === state.settings.chunkSec) {
+    state.cues = cached.cues;
+    state.duration = cached.duration || 0;
+    if (cached.detectedLang) updateLangBadge(cached.detectedLang);
+    initSegments(state.duration, cached.doneIndices || []);
+    renderTranscriptList();
+    showToast(`⚡ 已載入本機字幕快取（${state.cues.length} 句，$0 費用）`);
+  }
+
+  try {
+    const YT = await ensureYouTubeIframeAPI();
+    const myToken = state.sessionToken;
+
+    if (state.ytPlayer && state.ytReady) {
+      state.ytPlayer.loadVideoById({
+        videoId: parsed.videoId,
+        startSeconds: parsed.startTime || 0,
+      });
+      setTimeout(() => {
+        if (myToken !== state.sessionToken) return;
+        const dur = Number(state.ytPlayer.getDuration()) || 0;
+        if (dur > 0) state.duration = dur;
+        if (state.segments.length === 0) initSegments(state.duration, []);
+        else rebuildSegmentsPreservingDone();
+        runPreTranslationLoop(myToken);
+      }, 900);
+    } else {
+      dom.ytPlayerHost.innerHTML = '<div id="ytInnerPlayer"></div>';
+      state.ytReady = false;
+      state.ytPlayer = new YT.Player('ytInnerPlayer', {
+        width: '100%',
+        height: '100%',
+        videoId: parsed.videoId,
+        playerVars: {
+          autoplay: 0,
+          rel: 0,
+          modestbranding: 1,
+          playsinline: 1,
+          start: parsed.startTime || 0,
+        },
+        events: {
+          onReady: (ev) => {
+            state.ytReady = true;
+            if (myToken !== state.sessionToken) return;
+            const d = Number(ev.target.getDuration()) || 0;
+            if (d > 0) state.duration = d;
+            const title = ev.target.getVideoData?.()?.title;
+            if (title && !providedTitle) dom.videoTitle.textContent = title;
+            if (state.segments.length === 0) initSegments(state.duration, []);
+            else rebuildSegmentsPreservingDone();
+            runPreTranslationLoop(myToken);
+          },
+          onError: (ev) => {
+            showToast(`YouTube 播放器回報錯誤（代碼 ${ev.data}），若該片禁止嵌入可改用「擷取分頁」`, 5000);
+          },
+        },
+      });
+    }
+  } catch (err) {
+    setStatus('error', err.message);
+    showToast(err.message);
+  }
+}
+
+async function mountDirectOrHlsVideo(parsed) {
+  state.mode = parsed.type;
+  dom.nativeVideo.classList.remove('hidden');
+
+  if (parsed.type === 'hls') {
+    if (dom.nativeVideo.canPlayType('application/vnd.apple.mpegurl')) {
+      dom.nativeVideo.src = parsed.url;
+    } else {
+      try {
+        await loadScriptOnce('https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js');
+        if (window.Hls && window.Hls.isSupported()) {
+          const hls = new window.Hls();
+          hls.loadSource(parsed.url);
+          hls.attachMedia(dom.nativeVideo);
+          state.hlsInstance = hls;
+        } else {
+          showToast('此瀏覽器不支援 HLS 播放');
+        }
+      } catch {
+        showToast('無法載入 HLS 串流解碼器');
+      }
+    }
+  } else {
+    dom.nativeVideo.src = parsed.url;
+  }
+
+  dom.subZh.textContent = '影片已就緒！播放後可點擊「🖥️ 擷取分頁即時翻」為此直連串流上即時中文字幕';
+  dom.subOrig.textContent = '（若要完整後台預譯，建議下載後使用「📁 本機影片」載入）';
+  setStatus('ready', `已載入 ${parsed.platformLabel}`);
+}
+
+async function loadLocalVideoFile(file) {
+  if (!file) return;
+  resetCurrentSession();
+  state.mode = 'local';
+  state.cacheKey = `local_${file.name}_${file.size}_${state.settings.targetLang}`;
+  state.localObjectUrl = URL.createObjectURL(file);
+
+  dom.stageMeta.classList.remove('hidden');
+  dom.toggleTranscriptBtn.classList.remove('hidden');
+  dom.platformBadge.textContent = '本機影片';
+  dom.videoTitle.textContent = file.name;
+  dom.nativeVideo.src = state.localObjectUrl;
+  dom.nativeVideo.classList.remove('hidden');
+
+  const myToken = state.sessionToken;
+  setStatus('working', '正在解析本機影片音軌以進行後台字幕預譯...');
+  dom.subZh.classList.add('interim');
+  dom.subZh.textContent = '⏳ 正在本機提取音軌，馬上開始背景翻譯字幕...';
+  dom.subOrig.textContent = '你也可以直接按播放先看畫面';
+
+  const cached = loadSubtitleCache(state.cacheKey);
+  if (cached && Array.isArray(cached.cues) && cached.cues.length > 0 && cached.chunkSec === state.settings.chunkSec) {
+    state.cues = cached.cues;
+    state.duration = cached.duration || 0;
+    if (cached.detectedLang) updateLangBadge(cached.detectedLang);
+    initSegments(state.duration, cached.doneIndices || []);
+    renderTranscriptList();
+    showToast(`⚡ 已載入本機影片字幕快取（${state.cues.length} 句）`);
+  }
+
+  try {
+    const decoded = await decodeLocalMediaAudio(file);
+    if (myToken !== state.sessionToken) return;
+    state.decodedLocalAudio = decoded;
+    state.duration = decoded.duration;
+    if (state.segments.length === 0) initSegments(decoded.duration, []);
+    else rebuildSegmentsPreservingDone();
+    runPreTranslationLoop(myToken);
+  } catch (err) {
+    if (myToken !== state.sessionToken) return;
+    setStatus('ready', err.message);
+    dom.subZh.classList.remove('interim');
+    dom.subZh.textContent = err.message;
+    dom.subOrig.textContent = '點上方「🖥️ 擷取 Chrome 分頁即時翻」並選取本分頁即可邊播邊翻譯';
+    showToast(err.message, 5000);
+  }
+}
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) {
+      resolve();
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('Script load failed'));
+    document.head.appendChild(s);
+  });
+}
+
+// ============================================================================
+// Chrome Tab Capture + Live Translation + Interactive Main-Video Crop Lock
+// ============================================================================
+
+async function startTabCapture() {
+  if (!state.settings.apiKey) {
+    showToast('請先設定 Gemini API Key 再啟動即時翻譯');
+    openSettingsModal();
+    return;
+  }
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+    showToast('此瀏覽器不支援分頁擷取，請使用電腦版 Chrome / Edge');
+    return;
+  }
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30, max: 60 } },
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'include',
+    });
+  } catch (err) {
+    if (err.name !== 'NotAllowedError') {
+      showToast(`無法啟動分頁擷取：${err.message}`);
+    }
+    return;
+  }
+
+  const audioTracks = stream.getAudioTracks();
+  if (!audioTracks || audioTracks.length === 0) {
+    stream.getTracks().forEach((t) => t.stop());
+    showToast('⚠️ 沒有收到分頁聲音！請重新點擊並在彈窗勾選「分享分頁音訊」', 5500);
+    return;
+  }
+
+  const savedCrop = state.pendingCrop;
+  resetCurrentSession();
+  state.pendingCrop = null;
+  state.mode = 'capture';
+  state.captureStream = stream;
+  state.captureStartMs = Date.now();
+
+  dom.stageMeta.classList.remove('hidden');
+  dom.toggleTranscriptBtn.classList.remove('hidden');
+  dom.captureToolbar.classList.remove('hidden');
+  dom.captureStage.classList.remove('hidden');
+  dom.platformBadge.textContent = 'Chrome 分頁即時翻';
+  const trackLabel = stream.getVideoTracks()[0]?.label || '正在擷取的 Chrome 分頁';
+  dom.videoTitle.textContent = trackLabel;
+
+  dom.captureVideo.srcObject = stream;
+  dom.captureVideo.muted = true; // Avoid double echo since original Chrome tab is playing audio!
+  dom.captureVideo.play().catch(() => {});
+
+  // Apply Bookmarklet-detected largest video crop automatically if present!
+  if (savedCrop) {
+    applyVideoCrop(savedCrop);
+    showToast('🎯 已自動裁切並鎖定最大主影片區域！', 3500);
+  } else {
+    clearVideoCrop();
+  }
+
+  // Listen for user clicking Chrome's built-in "Stop sharing" button
+  stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+    if (state.mode === 'capture') {
+      stopTabCaptureInternal();
+      setStatus('idle', '分頁擷取已結束');
+      showToast('已停止分頁擷取');
+    }
+  });
+
+  await startLiveAudioPipeline();
+}
+
+async function startLiveAudioPipeline() {
+  if (!state.captureStream) return;
+  const engine = state.settings.liveEngine || 'vad';
+  dom.liveEngineSelect.value = engine;
+
+  if (state.audioCapture) {
+    state.audioCapture.stop();
+    state.audioCapture = null;
+  }
+  if (state.liveClient) {
+    state.liveClient.disconnect(true);
+    state.liveClient = null;
+  }
+
+  state.audioCapture = new StreamAudioCapture({
+    vadThreshold: 0.013,
+    silenceMs: 650,
+    maxChunkMs: 6800,
+    minChunkMs: 650,
+    onLevel: (lvl) => {
+      dom.audioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
+    },
+    onVadChunk: (chunk) => {
+      if (state.mode !== 'capture') return;
+      enqueueVadTranslation(chunk);
+    },
+    onLivePcm16: (b64) => {
+      if (state.liveClient && state.liveClient.setupDone) {
+        state.liveClient.sendAudioChunk(b64);
+      }
+    },
+  });
+
+  if (engine === 'live') {
+    setStatus('working', '正在連線 Gemini 3.8 Live 即時同傳串流...');
+    dom.subZh.classList.add('interim');
+    dom.subZh.textContent = '⏳ 正在連線 Gemini 3.8 Live 超低延遲口譯引擎...';
+    dom.subOrig.textContent = '';
+
+    const client = new VideoLiveTranslator();
+    state.liveClient = client;
+
+    client.onUsage = ({ model, usage }) => recordUsage({ model, usage });
+    client.onPartial = ({ original, translation }) => {
+      if (translation) {
+        dom.subZh.classList.add('interim');
+        dom.subZh.textContent = translation;
+      }
+      if (original) {
+        dom.subOrig.textContent = original;
+      }
+    };
+    client.onTurnComplete = ({ original, translation }) => {
+      if (translation || original) {
+        appendLiveCue({ original, translation });
+      }
+    };
+    client.onGoAway = () => {
+      if (state.mode === 'capture' && state.liveClient === client) {
+        client
+          .connect({
+            apiKey: state.settings.apiKey,
+            model: state.settings.liveModel,
+            targetLang: state.settings.targetLang,
+            glossary: state.settings.glossary,
+            resume: true,
+          })
+          .catch(() => {});
+      }
+    };
+    client.onStateChange = (st, detail) => {
+      if (st === 'ready') {
+        setStatus('live', '🚀 Gemini 3.8 Live 極速同傳進行中');
+      } else if (st === 'closed' && state.mode === 'capture') {
+        setStatus('working', 'Live 連線重連中...');
+        client
+          .connect({
+            apiKey: state.settings.apiKey,
+            model: state.settings.liveModel,
+            targetLang: state.settings.targetLang,
+            glossary: state.settings.glossary,
+            resume: true,
+          })
+          .catch((e) => {
+            setStatus('error', e.message);
+            showToast(`Live 重連失敗，已自動切回分段超省模式`, 4000);
+            state.settings.liveEngine = 'vad';
+            saveSettingsToStorage();
+            startLiveAudioPipeline();
+          });
+      } else if (st === 'error') {
+        setStatus('error', detail || 'Live 串流錯誤');
+      }
+    };
+
+    try {
+      await client.connect({
+        apiKey: state.settings.apiKey,
+        model: state.settings.liveModel,
+        targetLang: state.settings.targetLang,
+        glossary: state.settings.glossary,
+      });
+      await state.audioCapture.startFromStream(state.captureStream, { mode: 'live' });
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = '🎧 已連線！請播放影片，即時中文字幕將自動浮現';
+      dom.subOrig.textContent = '提示：可按上方「✂️ 框選鎖定主影片」只保留畫面最大主影片';
+    } catch (err) {
+      showToast(`3.8 Live 連線失敗（${err.message}），自動切換為分段超省模式`, 4500);
+      state.settings.liveEngine = 'vad';
+      saveSettingsToStorage();
+      await startLiveAudioPipeline();
+    }
+    return;
+  }
+
+  // Default: VAD Chunked Live Translation (super cheap & accurate)
+  try {
+    await state.audioCapture.startFromStream(state.captureStream, { mode: 'vad' });
+    setStatus('live', `🎙️ 分頁即時聽譯中（${state.settings.model}）`);
+    dom.subZh.classList.remove('interim');
+    dom.subZh.textContent = '🎧 正在聆聽分頁音訊！影片講話時將即時翻成中文字幕';
+    dom.subOrig.textContent = '提示：點上方「✂️ 框選鎖定主影片」可把側欄裁切掉，只看中間大影片';
+  } catch (err) {
+    setStatus('error', err.message);
+    showToast(err.message, 5000);
+  }
+}
+
+function enqueueVadTranslation(chunk) {
+  if (state.liveQueue.length >= 4) {
+    state.liveQueue.shift(); // Drop oldest backlog if audio is falling behind
+  }
+  state.liveQueue.push(chunk);
+  drainVadQueue();
+}
+
+async function drainVadQueue() {
+  if (state.liveInFlight >= 2 || state.liveQueue.length === 0 || state.mode !== 'capture') return;
+  const chunk = state.liveQueue.shift();
+  state.liveInFlight += 1;
+
+  try {
+    const res = await translateLiveAudioUtterance({
+      apiKey: state.settings.apiKey,
+      model: state.settings.model,
+      audioBase64: chunk.base64,
+      mimeType: chunk.mimeType,
+      targetLang: state.settings.targetLang,
+      glossary: state.settings.glossary,
+      previousContext: state.lastTranslatedContext,
+    });
+    if (state.mode !== 'capture') return;
+    if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
+    if (res.hasSpeech && (res.translation || res.original)) {
+      appendLiveCue({ original: res.original, translation: res.translation });
+    }
+  } catch (err) {
+    if (state.mode === 'capture') {
+      setStatus('error', `即時翻譯錯誤：${redactSecrets(err.message)}`);
+    }
+  } finally {
+    state.liveInFlight -= 1;
+    drainVadQueue();
+  }
+}
+
+function stopTabCaptureInternal() {
+  state.liveQueue = [];
+  if (state.audioCapture) {
+    state.audioCapture.stop();
+    state.audioCapture = null;
+  }
+  if (state.liveClient) {
+    state.liveClient.disconnect(true);
+    state.liveClient = null;
+  }
+  if (state.captureStream) {
+    state.captureStream.getTracks().forEach((t) => t.stop());
+    state.captureStream = null;
+  }
+  dom.captureVideo.srcObject = null;
+  dom.audioMeterFill.style.width = '0%';
+  setCropMode(false);
+  clearVideoCrop();
+}
+
+// ============================================================================
+// Interactive Main-Video Crop Lock (GPU CSS Viewport Zoom)
+// ============================================================================
+
+function applyVideoCrop(crop) {
+  if (!crop || crop.w < 0.08 || crop.h < 0.08) return;
+  state.activeCrop = crop;
+  dom.captureVideo.classList.add('cropped');
+  dom.captureVideo.style.width = `${(100 / crop.w).toFixed(3)}%`;
+  dom.captureVideo.style.height = `${(100 / crop.h).toFixed(3)}%`;
+  dom.captureVideo.style.left = `${(-(crop.x / crop.w) * 100).toFixed(3)}%`;
+  dom.captureVideo.style.top = `${(-(crop.y / crop.h) * 100).toFixed(3)}%`;
+  dom.resetCropBtn.classList.remove('hidden');
+}
+
+function clearVideoCrop() {
+  state.activeCrop = null;
+  dom.captureVideo.classList.remove('cropped');
+  dom.captureVideo.style.width = '100%';
+  dom.captureVideo.style.height = '100%';
+  dom.captureVideo.style.left = '0';
+  dom.captureVideo.style.top = '0';
+  dom.resetCropBtn.classList.add('hidden');
+}
+
+function setCropMode(enabled) {
+  state.cropMode = Boolean(enabled);
+  dom.cropToggleBtn.classList.toggle('active', state.cropMode);
+  dom.cropOverlay.classList.toggle('hidden', !state.cropMode);
+  dom.cropSelectionBox.classList.add('hidden');
+  if (state.cropMode) {
+    // Show full uncropped frame so user can drag accurately
+    clearVideoCrop();
+  }
+}
+
+function bindCropDragHandlers() {
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let curX = 0;
+  let curY = 0;
+
+  dom.cropOverlay.addEventListener('pointerdown', (ev) => {
+    if (!state.cropMode) return;
+    const rect = dom.cropOverlay.getBoundingClientRect();
+    dragging = true;
+    startX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+    startY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+    curX = startX;
+    curY = startY;
+    dom.cropOverlay.setPointerCapture(ev.pointerId);
+    dom.cropSelectionBox.classList.remove('hidden');
+    updateBox();
+  });
+
+  dom.cropOverlay.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    const rect = dom.cropOverlay.getBoundingClientRect();
+    curX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+    curY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+    updateBox();
+  });
+
+  dom.cropOverlay.addEventListener('pointerup', () => {
+    if (!dragging) return;
+    dragging = false;
+    const rect = dom.cropOverlay.getBoundingClientRect();
+    const x1 = Math.min(startX, curX) / rect.width;
+    const y1 = Math.min(startY, curY) / rect.height;
+    const w = Math.abs(curX - startX) / rect.width;
+    const h = Math.abs(curY - startY) / rect.height;
+
+    setCropMode(false);
+    if (w >= 0.1 && h >= 0.1) {
+      applyVideoCrop({ x: x1, y: y1, w, h });
+      showToast('✂️ 已鎖定主影片範圍！點「還原全畫面」可隨時恢復');
+    } else {
+      showToast('框選範圍太小，已取消裁切');
+    }
+  });
+
+  function updateBox() {
+    const left = Math.min(startX, curX);
+    const top = Math.min(startY, curY);
+    const width = Math.abs(curX - startX);
+    const height = Math.abs(curY - startY);
+    dom.cropSelectionBox.style.left = `${left}px`;
+    dom.cropSelectionBox.style.top = `${top}px`;
+    dom.cropSelectionBox.style.width = `${width}px`;
+    dom.cropSelectionBox.style.height = `${height}px`;
+  }
+}
+
+// ============================================================================
+// Export (.SRT & Copy Transcript)
+// ============================================================================
+
+function exportSrtFile() {
+  if (state.cues.length === 0) {
+    showToast('目前還沒有可匯出的字幕');
+    return;
+  }
+  const lines = [];
+  state.cues.forEach((c, idx) => {
+    lines.push(String(idx + 1));
+    lines.push(`${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}`);
+    lines.push(c.translation);
+    if (state.settings.showOriginal && c.original && c.original !== c.translation) {
+      lines.push(c.original);
+    }
+    lines.push('');
+  });
+
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeName = (dom.videoTitle.textContent || 'subtitles')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .slice(0, 50);
+  a.href = url;
+  a.download = `${safeName}.srt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(`已下載 ${safeName}.srt（共 ${state.cues.length} 句）`);
+}
+
+async function copyAllTranscript() {
+  if (state.cues.length === 0) {
+    showToast('目前沒有可複製的字幕');
+    return;
+  }
+  const text = state.cues
+    .map((c) => `[${formatTime(c.start)}] ${c.translation}${c.original ? `\n${c.original}` : ''}`)
+    .join('\n\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`已複製全部 ${state.cues.length} 句雙語字幕`);
+  } catch {
+    showToast('複製失敗，請改用「⬇ .SRT」下載');
+  }
+}
+
+// ============================================================================
+// Modals (Settings & Bookmarklet)
+// ============================================================================
+
+function openSettingsModal() {
+  dom.apiKeyInput.value = state.settings.apiKey || '';
+  dom.apiKeyInput.type = 'password';
+  dom.toggleKeyVisibilityBtn.textContent = '顯示';
+  dom.settingsModelSelect.value = state.settings.model;
+  dom.settingsTargetLang.value = state.settings.targetLang;
+  dom.settingsChunkSec.value = String(state.settings.chunkSec);
+  dom.settingsPrefetchMode.value = state.settings.prefetchMode;
+  dom.settingsGlossary.value = state.settings.glossary || '';
+  dom.apiKeyTestStatus.className = 'field-hint';
+  dom.apiKeyTestStatus.textContent = '支援與「隨身口譯官」共用同網域本機金鑰；可免費申請或使用 Google AI Pro 每月 $10 額度。';
+  renderUsage();
+  dom.settingsModal.classList.remove('hidden');
+}
+
+function closeSettingsModal() {
+  dom.settingsModal.classList.add('hidden');
+}
+
+function saveSettingsFromModal() {
+  const prevLang = state.settings.targetLang;
+  const prevChunk = state.settings.chunkSec;
+
+  state.settings.apiKey = dom.apiKeyInput.value.trim();
+  state.settings.model = dom.settingsModelSelect.value;
+  state.settings.targetLang = dom.settingsTargetLang.value;
+  state.settings.chunkSec = Number(dom.settingsChunkSec.value) || 120;
+  state.settings.prefetchMode = dom.settingsPrefetchMode.value;
+  state.settings.glossary = dom.settingsGlossary.value.trim();
+
+  saveSettingsToStorage();
+  applySettingsToUI();
+  closeSettingsModal();
+  showToast('✅ 設定已儲存');
+
+  // If a YouTube/local video was waiting for API key, kick off pre-translation immediately!
+  if (state.settings.apiKey && (state.mode === 'youtube' || state.mode === 'local')) {
+    if (prevLang !== state.settings.targetLang || prevChunk !== state.settings.chunkSec) {
+      state.cues = [];
+      initSegments(state.duration, []);
+      renderTranscriptList();
+    }
+    if (!state.pretransRunning && !state.pretransPaused) {
+      runPreTranslationLoop(state.sessionToken);
+    }
+  }
+}
+
+function openBookmarkletModal() {
+  const baseUrl = window.location.origin + window.location.pathname;
+  const code = buildLargestVideoBookmarklet(baseUrl);
+  dom.bookmarkletDragLink.href = code;
+  dom.bookmarkletModal.classList.remove('hidden');
+}
+
+function closeBookmarkletModal() {
+  dom.bookmarkletModal.classList.add('hidden');
+}
+
+// ============================================================================
+// Event Binding & Boot
+// ============================================================================
+
+function bindEvents() {
+  dom.urlForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    loadFromUrl(dom.videoUrlInput.value);
+  });
+
+  dom.videoUrlInput.addEventListener('input', () => {
+    dom.clearUrlBtn.classList.toggle('hidden', !dom.videoUrlInput.value);
+  });
+
+  dom.clearUrlBtn.addEventListener('click', () => {
+    dom.videoUrlInput.value = '';
+    dom.clearUrlBtn.classList.add('hidden');
+    dom.videoUrlInput.focus();
+  });
+
+  dom.tabCaptureBtn.addEventListener('click', () => startTabCapture());
+  dom.fallbackCaptureBtn.addEventListener('click', () => startTabCapture());
+
+  dom.localFileBtn.addEventListener('click', () => dom.localFileInput.click());
+  dom.localFileInput.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) loadLocalVideoFile(file);
+    dom.localFileInput.value = '';
+  });
+
+  // Drag & drop local video file anywhere onto the viewport
+  dom.videoViewport.addEventListener('dragover', (ev) => {
+    ev.preventDefault();
+  });
+  dom.videoViewport.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    const file = ev.dataTransfer?.files?.[0];
+    if (file && (file.type.startsWith('video/') || file.type.startsWith('audio/'))) {
+      loadLocalVideoFile(file);
+    }
+  });
+
+  // Model & Live Engine quick switches
+  dom.quickModelSelect.addEventListener('change', () => {
+    state.settings.model = dom.quickModelSelect.value;
+    saveSettingsToStorage();
+    showToast(`已切換模型：${state.settings.model}`);
+  });
+
+  dom.liveEngineSelect.addEventListener('change', () => {
+    state.settings.liveEngine = dom.liveEngineSelect.value;
+    saveSettingsToStorage();
+    if (state.mode === 'capture') {
+      startLiveAudioPipeline();
+    }
+  });
+
+  dom.cropToggleBtn.addEventListener('click', () => setCropMode(!state.cropMode));
+  dom.resetCropBtn.addEventListener('click', () => {
+    clearVideoCrop();
+    showToast('已還原完整分頁畫面');
+  });
+  dom.stopCaptureBtn.addEventListener('click', () => {
+    stopTabCaptureInternal();
+    setStatus('idle', '已停止分頁擷取');
+  });
+
+  // Subtitle controls
+  dom.toggleOrigBtn.addEventListener('click', () => {
+    state.settings.showOriginal = !state.settings.showOriginal;
+    saveSettingsToStorage();
+    applySettingsToUI();
+  });
+
+  dom.toggleOverlayBtn.addEventListener('click', () => {
+    state.settings.overlaySubtitles = !state.settings.overlaySubtitles;
+    saveSettingsToStorage();
+    applySettingsToUI();
+  });
+
+  dom.fontDecBtn.addEventListener('click', () => {
+    state.settings.fontSizeIndex = Math.max(0, state.settings.fontSizeIndex - 1);
+    saveSettingsToStorage();
+    applySettingsToUI();
+  });
+
+  dom.fontIncBtn.addEventListener('click', () => {
+    state.settings.fontSizeIndex = Math.min(FONT_SIZES.length - 1, state.settings.fontSizeIndex + 1);
+    saveSettingsToStorage();
+    applySettingsToUI();
+  });
+
+  const updateOffset = (delta) => {
+    state.subtitleOffsetSec = delta === 0 ? 0 : Number((state.subtitleOffsetSec + delta).toFixed(1));
+    const sign = state.subtitleOffsetSec > 0 ? '+' : '';
+    dom.offsetResetBtn.textContent = `${sign}${state.subtitleOffsetSec.toFixed(1)}s`;
+    state.activeCueIndex = -1;
+    syncSubtitleLoop();
+  };
+  dom.offsetMinusBtn.addEventListener('click', () => updateOffset(-0.5));
+  dom.offsetResetBtn.addEventListener('click', () => updateOffset(0));
+  dom.offsetPlusBtn.addEventListener('click', () => updateOffset(0.5));
+
+  dom.pretransPauseBtn.addEventListener('click', () => {
+    state.pretransPaused = !state.pretransPaused;
+    if (state.pretransPaused && state.pretransAbort) {
+      state.pretransAbort.abort();
+    }
+    updatePauseButtonUI();
+    if (!state.pretransPaused) {
+      runPreTranslationLoop(state.sessionToken);
+    } else {
+      dom.pretransStatusText.textContent = '⏸ 已暫停後台預譯（已譯好的字幕仍正常同步顯示）';
+    }
+  });
+
+  dom.retransChunkBtn.addEventListener('click', () => {
+    const seg = getSegmentAtTime(getCurrentPlayerTime());
+    if (!seg) return;
+    seg.status = 'pending';
+    state.pretransPaused = false;
+    updatePauseButtonUI();
+    renderSegmentTrack();
+    if (!state.pretransRunning) {
+      runPreTranslationLoop(state.sessionToken);
+    }
+    showToast(`已排入重翻第 ${seg.index + 1} 段（${formatTime(seg.start)}–${formatTime(seg.end)}）`);
+  });
+
+  dom.exportSrtBtn.addEventListener('click', () => exportSrtFile());
+
+  dom.fullscreenBtn.addEventListener('click', () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      dom.playerStage.requestFullscreen?.().catch(() => {
+        showToast('此瀏覽器不支援容器全螢幕');
+      });
+    }
+  });
+
+  dom.toggleTranscriptBtn.addEventListener('click', () => {
+    dom.workspace.classList.toggle('transcript-collapsed');
+  });
+
+  dom.transcriptSearch.addEventListener('input', () => renderTranscriptList());
+  dom.copyTranscriptBtn.addEventListener('click', () => copyAllTranscript());
+  dom.clearCacheBtn.addEventListener('click', () => {
+    if (state.cacheKey) {
+      localStorage.removeItem(STORAGE_KEYS.cachePrefix + state.cacheKey);
+    }
+    state.cues = [];
+    state.segments.forEach((s) => (s.status = 'pending'));
+    renderSegmentTrack();
+    renderTranscriptList();
+    dom.subZh.textContent = '已清除此影片字幕快取';
+    dom.subOrig.textContent = '';
+    showToast('已清除目前影片快取');
+  });
+
+  // Modals
+  dom.settingsBtn.addEventListener('click', openSettingsModal);
+  dom.costPillBtn.addEventListener('click', openSettingsModal);
+  dom.openSettingsFromBannerBtn.addEventListener('click', openSettingsModal);
+  dom.closeSettingsBtn.addEventListener('click', closeSettingsModal);
+  dom.cancelSettingsBtn.addEventListener('click', closeSettingsModal);
+  dom.saveSettingsBtn.addEventListener('click', saveSettingsFromModal);
+
+  dom.toggleKeyVisibilityBtn.addEventListener('click', () => {
+    const isPwd = dom.apiKeyInput.type === 'password';
+    dom.apiKeyInput.type = isPwd ? 'text' : 'password';
+    dom.toggleKeyVisibilityBtn.textContent = isPwd ? '隱藏' : '顯示';
+  });
+
+  dom.testKeyBtn.addEventListener('click', async () => {
+    dom.apiKeyTestStatus.className = 'field-hint';
+    dom.apiKeyTestStatus.textContent = '⏳ 正在測試 Gemini API 連線...';
+    const res = await testGeminiApiKey(dom.apiKeyInput.value, dom.settingsModelSelect.value);
+    dom.apiKeyTestStatus.className = `field-hint ${res.ok ? 'ok' : 'err'}`;
+    dom.apiKeyTestStatus.textContent = res.ok ? `✅ ${res.message}` : `❌ ${res.message}`;
+  });
+
+  dom.resetUsageBtn.addEventListener('click', () => {
+    state.usage = { monthKey: currentMonthKey(), calls: 0, usd: 0 };
+    try {
+      localStorage.setItem(STORAGE_KEYS.usage, JSON.stringify(state.usage));
+    } catch {
+      // ignore
+    }
+    renderUsage();
+    showToast('本月估算統計已歸零');
+  });
+
+  dom.bookmarkletBtn.addEventListener('click', openBookmarkletModal);
+  dom.closeBookmarkletBtn.addEventListener('click', closeBookmarkletModal);
+  dom.doneBookmarkletBtn.addEventListener('click', closeBookmarkletModal);
+  dom.bookmarkletDragLink.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    showToast('請「按住這個按鈕並拖曳」到 Chrome 書籤列上使用！', 4000);
+  });
+  dom.copyBookmarkletBtn.addEventListener('click', async () => {
+    const baseUrl = window.location.origin + window.location.pathname;
+    const code = buildLargestVideoBookmarklet(baseUrl);
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast('已複製書籤程式碼！可在 Chrome 新增書籤並貼到網址欄');
+    } catch {
+      showToast('複製失敗，請直接拖曳上方按鈕到書籤列');
+    }
+  });
+
+  // Close modal on backdrop click or Escape
+  [dom.settingsModal, dom.bookmarkletModal].forEach((backdrop) => {
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) backdrop.classList.add('hidden');
+    });
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closeSettingsModal();
+      closeBookmarkletModal();
+      if (state.cropMode) setCropMode(false);
+      return;
+    }
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    if (ev.key === 'b' || ev.key === 'B') {
+      dom.toggleOrigBtn.click();
+    } else if (ev.key === 'f' || ev.key === 'F') {
+      dom.fullscreenBtn.click();
+    } else if (ev.key === '[') {
+      dom.offsetMinusBtn.click();
+    } else if (ev.key === ']') {
+      dom.offsetPlusBtn.click();
+    }
+  });
+
+  bindCropDragHandlers();
+}
+
+function handleIncomingQueryParams() {
+  const params = new URLSearchParams(window.location.search);
+  const urlParam = params.get('url');
+  const titleParam = params.get('title') || '';
+  const modeParam = params.get('mode') || '';
+  const cropParam = params.get('crop') || '';
+
+  if (cropParam) {
+    const nums = cropParam.split(',').map(Number);
+    if (nums.length === 4 && nums.every((n) => Number.isFinite(n))) {
+      const [x1, y1, x2, y2] = nums;
+      const w = x2 - x1;
+      const h = y2 - y1;
+      if (w >= 0.1 && h >= 0.1 && w <= 1 && h <= 1) {
+        state.pendingCrop = { x: x1, y: y1, w, h };
+      }
+    }
+  }
+
+  if (urlParam) {
+    dom.videoUrlInput.value = urlParam;
+    dom.clearUrlBtn.classList.remove('hidden');
+    if (modeParam === 'tab') {
+      loadFromUrl(urlParam, { providedTitle: titleParam });
+    } else {
+      loadFromUrl(urlParam, { providedTitle: titleParam });
+    }
+  }
+}
+
+function init() {
+  setUsageObserver(recordUsage);
+  loadSettings();
+  loadUsage();
+  bindEvents();
+  handleIncomingQueryParams();
+
+  state.syncTimer = setInterval(syncSubtitleLoop, 100);
+}
+
+init();
