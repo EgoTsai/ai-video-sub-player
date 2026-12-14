@@ -43,6 +43,7 @@ import {
   generateRandomCloudToken,
   buildGasVaultScriptTemplate,
 } from './cloud-sync.js?v=1.4.0';
+import { FloatingSubtitlePiP, isDocumentPiPSupported } from './pip-subtitle.js?v=1.9.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -167,6 +168,9 @@ const state = {
   audioCapture: null,
   liveClient: null,
   captureStartMs: 0,
+  capturePaused: false,
+  captureSourceUrl: '',
+  liveCuesSinceCloudSync: 0,
   liveInFlight: 0,
   liveQueue: [],
   liveStreamSeq: 0,
@@ -174,6 +178,10 @@ const state = {
   pendingCrop: null, // { x, y, w, h } normalized 0..1
   activeCrop: null,
   cropMode: false,
+
+  // Status mirror for Floating PiP Subtitle Bar
+  lastStatusKind: 'idle',
+  lastStatusText: '待命中',
 
   // Sync timer
   syncTimer: null,
@@ -223,6 +231,8 @@ const dom = {
   captureToolbar: $('captureToolbar'),
   audioMeterFill: $('audioMeterFill'),
   liveEngineSelect: $('liveEngineSelect'),
+  openPipFromCaptureBtn: $('openPipFromCaptureBtn'),
+  capturePauseBtn: $('capturePauseBtn'),
   cropToggleBtn: $('cropToggleBtn'),
   resetCropBtn: $('resetCropBtn'),
   stopCaptureBtn: $('stopCaptureBtn'),
@@ -255,6 +265,8 @@ const dom = {
   webpageFallback: $('webpageFallback'),
   webpageFallbackDesc: $('webpageFallbackDesc'),
   openOriginalPageLink: $('openOriginalPageLink'),
+  fallbackOpenAndPipBtn: $('fallbackOpenAndPipBtn'),
+  fallbackPipOnlyBtn: $('fallbackPipOnlyBtn'),
   fallbackCaptureBtn: $('fallbackCaptureBtn'),
 
   subtitleDock: $('subtitleDock'),
@@ -281,6 +293,7 @@ const dom = {
   pretransPauseBtn: $('pretransPauseBtn'),
   retransChunkBtn: $('retransChunkBtn'),
   exportSrtBtn: $('exportSrtBtn'),
+  floatingPipBtn: $('floatingPipBtn'),
   fullscreenBtn: $('fullscreenBtn'),
 
   transcriptPanel: $('transcriptPanel'),
@@ -351,8 +364,123 @@ function showToast(message, durationMs = 3200) {
 }
 
 function setStatus(kind, text) {
+  state.lastStatusKind = kind;
+  state.lastStatusText = text;
   dom.statusDot.className = `status-dot ${kind}`;
   dom.statusText.textContent = text;
+  syncFloatingPip();
+}
+
+// ============================================================================
+// Always-On-Top Floating Subtitle Bar (Document Picture-in-Picture)
+// ============================================================================
+
+const floatingPip = new FloatingSubtitlePiP({
+  onPickTab: (pipWin) => {
+    startTabCapture({ preferFloating: true, callerWindow: pipWin });
+  },
+  onTogglePause: () => {
+    toggleCapturePause();
+  },
+  onToggleOriginal: () => {
+    state.settings.showOriginal = !state.settings.showOriginal;
+    saveSettingsToStorage();
+    applySettingsToUI();
+  },
+  onFontStep: (delta) => {
+    state.settings.fontSizeIndex = Math.max(
+      0,
+      Math.min(FONT_SIZES.length - 1, (state.settings.fontSizeIndex || 1) + delta)
+    );
+    saveSettingsToStorage();
+    applySettingsToUI();
+  },
+  onCloudSave: () => {
+    syncCurrentSubtitlesToCloud({ complete: false, silent: false });
+  },
+  onExportSrt: () => {
+    exportSrtFile();
+  },
+  onStopCapture: () => {
+    if (state.mode === 'capture') {
+      if (state.cues.length > 0 && isCloudConfigured(state.settings) && state.mediaIdentity) {
+        syncCurrentSubtitlesToCloud({ complete: false, silent: true });
+      }
+      stopTabCaptureInternal();
+      setStatus('idle', '已停止分頁即時翻譯');
+      syncFloatingPip();
+    }
+  },
+  onClose: () => {
+    dom.floatingPipBtn?.classList.remove('pip-active');
+  },
+});
+
+function syncFloatingPip(override = {}) {
+  if (!floatingPip.isOpen) return;
+  const capturing = state.mode === 'capture' && Boolean(state.captureStream);
+  const hasActiveMedia =
+    capturing || state.mode === 'youtube' || state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls';
+  floatingPip.update({
+    zh: dom.subZh?.textContent || '',
+    orig: dom.subOrig?.textContent || '',
+    interim: Boolean(dom.subZh?.classList.contains('interim')),
+    showOriginal: Boolean(state.settings.showOriginal),
+    fontSizeIndex: state.settings.fontSizeIndex,
+    statusKind: state.lastStatusKind,
+    statusText: state.lastStatusText,
+    capturing,
+    paused: Boolean(state.capturePaused),
+    needsPickTab: !hasActiveMedia,
+    showCloudBtn: isCloudConfigured(state.settings) && Boolean(state.mediaIdentity),
+    cueCount: state.cues.length,
+    ...override,
+  });
+}
+
+async function openFloatingSubtitleBar({ promptPickTab = false } = {}) {
+  if (!isDocumentPiPSupported()) {
+    showToast('此瀏覽器不支援置頂懸浮字幕條（請使用新版 Chrome / Edge），改用分頁擷取模式', 4500);
+    await startTabCapture();
+    return false;
+  }
+  if (!state.settings.apiKey && state.mode !== 'youtube' && state.mode !== 'local') {
+    showToast('請先設定 Gemini API Key 才能即時翻譯字幕');
+    openSettingsModal();
+    return false;
+  }
+  try {
+    await floatingPip.open({ width: 880, height: 152 });
+    dom.floatingPipBtn?.classList.add('pip-active');
+    syncFloatingPip(promptPickTab ? { needsPickTab: true } : {});
+    return true;
+  } catch (err) {
+    showToast(`無法開啟置頂懸浮字幕條：${err.message}`, 4500);
+    return false;
+  }
+}
+
+function toggleCapturePause() {
+  if (state.mode !== 'capture') return;
+  state.capturePaused = !state.capturePaused;
+  if (state.capturePaused) {
+    state.audioCapture?.setPaused(true, { flush: true });
+    state.liveClient?.sendAudioStreamEnd();
+    if (dom.capturePauseBtn) {
+      dom.capturePauseBtn.textContent = '▶ 繼續';
+      dom.capturePauseBtn.classList.add('active');
+    }
+    setStatus('ready', '⏸ 已暫停即時翻譯（靜止不消耗 API）');
+  } else {
+    state.audioCapture?.resumeContext?.();
+    state.audioCapture?.setPaused(false);
+    if (dom.capturePauseBtn) {
+      dom.capturePauseBtn.textContent = '⏸ 暫停';
+      dom.capturePauseBtn.classList.remove('active');
+    }
+    setStatus('live', `🎙️ 分頁即時聽譯中（${state.settings.model}）`);
+  }
+  syncFloatingPip();
 }
 
 function formatTime(sec) {
@@ -447,6 +575,7 @@ function applySettingsToUI() {
   applyTranscriptCollapsedUI();
   applyPlaybackRateUI();
   updateCloudStatusUI();
+  syncFloatingPip();
 }
 
 function updateCloudStatusUI() {
@@ -1042,9 +1171,16 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
   dom.subZh.classList.remove('interim');
   dom.subZh.textContent = cue.translation;
   dom.subOrig.textContent = cue.original;
+  syncFloatingPip();
   renderTranscriptList(true);
   if (state.mode === 'local') {
     saveSubtitleCache();
+  } else if (state.mode === 'capture' && state.mediaIdentity) {
+    state.liveCuesSinceCloudSync += 1;
+    if (state.liveCuesSinceCloudSync >= 5) {
+      state.liveCuesSinceCloudSync = 0;
+      saveSubtitleCache({ complete: false, syncCloud: isCloudConfigured(state.settings) });
+    }
   }
 }
 
@@ -1359,6 +1495,7 @@ function syncSubtitleLoop() {
     dom.subZh.classList.toggle('interim', nextInterim);
     dom.subZh.textContent = nextZh;
     dom.subOrig.textContent = nextOrig;
+    syncFloatingPip();
   }
 
   if (idx !== state.activeCueIndex) {
@@ -1920,16 +2057,28 @@ async function loadFromUrl(rawInput, { providedTitle = '' } = {}) {
     return;
   }
 
-  // Generic webpage -> guide to 1-click Tab Capture + Auto-Crop
+  // Generic webpage -> check cloud subtitle vault for URL + guide to 2-step Floating Subtitle Bar!
   state.mode = 'webpage';
+  state.captureSourceUrl = parsed.url;
+  const webIdentity = await computeUrlMediaIdentity(parsed, state.settings.targetLang);
+  state.mediaIdentity = webIdentity;
+  state.cacheKey = webIdentity.mediaKey;
+
   dom.webpageFallback.classList.remove('hidden');
   dom.openOriginalPageLink.href = parsed.url;
-  dom.webpageFallbackDesc.textContent = state.pendingCrop
-    ? `🎯 書籤工具已鎖定該頁面的最大主影片座標！請點下方「立即擷取分頁」選取原分頁並勾選分頁音訊，系統會自動放大裁切主影片並即時翻譯中文字幕。`
-    : `此網址（${parsed.platformLabel}）受網站安全規則限制無法直接嵌入。請在新分頁播放後，使用本頁「擷取 Chrome 分頁即時翻」並框選鎖定最大主影片！`;
-  dom.subZh.textContent = '請使用「🖥️ 擷取 Chrome 分頁即時翻」觀看此網站並即時上中文字幕';
-  dom.subOrig.textContent = '';
-  setStatus('ready', `已準備分頁擷取模式：${parsed.platformLabel}`);
+  dom.webpageFallbackDesc.textContent = `此網站（${parsed.platformLabel}）禁止外部嵌入，且切換分頁時常會自動暫停影片。改用「置頂懸浮字幕條」可直接留在原網頁操作播放器、絕不暫停！`;
+  dom.subZh.textContent = '點上方「🪟 開啟原網頁＋彈出懸浮字幕條」，直接留在原網頁看影片＋即時中文字幕！';
+  dom.subOrig.textContent = '懸浮字幕條會永遠浮在影片下方，且翻譯完成的字幕會自動同步至 Google Drive 雲端';
+  setStatus('ready', `已準備懸浮字幕模式：${parsed.platformLabel}`);
+
+  // Auto-match Cloud Subtitle Vault in case this URL already has saved subtitles
+  lookupBestCachedSubtitle(webIdentity).then((matched) => {
+    if (!matched || matched.cues.length === 0 || state.mode !== 'webpage') return;
+    state.cues = matched.cues;
+    renderTranscriptList();
+    updateSubtitleSourceBadgeUI();
+    showToast(`☁️ 此網址在雲端已有 ${matched.cues.length} 句歷史字幕紀錄（列於右側時間軸，可隨時匯出 .SRT）`, 4800);
+  });
 }
 
 async function mountYouTubePlayer(parsed, providedTitle) {
@@ -2913,29 +3062,48 @@ function loadScriptOnce(src) {
 // Chrome Tab Capture + Live Translation + Interactive Main-Video Crop Lock
 // ============================================================================
 
-async function startTabCapture() {
+async function startTabCapture({ preferFloating = false, callerWindow = window } = {}) {
   if (!state.settings.apiKey) {
     showToast('請先設定 Gemini API Key 再啟動即時翻譯');
     openSettingsModal();
     return;
   }
-  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+  const activeNav =
+    callerWindow?.navigator?.mediaDevices && typeof callerWindow.navigator.mediaDevices.getDisplayMedia === 'function'
+      ? callerWindow.navigator
+      : navigator;
+  if (!activeNav.mediaDevices || typeof activeNav.mediaDevices.getDisplayMedia !== 'function') {
     showToast('此瀏覽器不支援分頁擷取，請使用電腦版 Chrome / Edge');
     return;
   }
 
+  const useFloatingFocus = Boolean(preferFloating || floatingPip.isOpen);
+  const displayOpts = {
+    video: { frameRate: { ideal: useFloatingFocus ? 12 : 30, max: useFloatingFocus ? 20 : 60 } },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    },
+    selfBrowserSurface: 'exclude',
+    surfaceSwitching: 'include',
+  };
+
+  // Use CaptureController so Chrome AUTOMATICALLY focuses the video tab in Floating PiP mode -> NEVER auto-pauses!
+  const ControllerCtor = callerWindow?.CaptureController || window.CaptureController;
+  if (typeof ControllerCtor === 'function') {
+    try {
+      const controller = new ControllerCtor();
+      controller.setFocusBehavior(useFloatingFocus ? 'focus-captured-surface' : 'no-focus-change');
+      displayOpts.controller = controller;
+    } catch {
+      // ignore if browser rejects focus behavior
+    }
+  }
+
   let stream;
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 30, max: 60 } },
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-      selfBrowserSurface: 'exclude',
-      surfaceSwitching: 'include',
-    });
+    stream = await activeNav.mediaDevices.getDisplayMedia(displayOpts);
   } catch (err) {
     if (err.name !== 'NotAllowedError') {
       showToast(`無法啟動分頁擷取：${err.message}`);
@@ -2947,23 +3115,53 @@ async function startTabCapture() {
   if (!audioTracks || audioTracks.length === 0) {
     stream.getTracks().forEach((t) => t.stop());
     showToast('⚠️ 沒有收到分頁聲音！請重新點擊並在彈窗勾選「分享分頁音訊」', 5500);
+    if (floatingPip.isOpen) {
+      floatingPip.update({
+        statusKind: 'error',
+        statusText: '⚠️ 未勾選「分享分頁音訊」— 請再點一次選取分頁並勾選音訊！',
+        needsPickTab: true,
+      });
+    }
     return;
   }
 
   const savedCrop = state.pendingCrop;
+  const preservedUrl = state.captureSourceUrl || state.source?.url || (dom.videoUrlInput?.value || '').trim();
   resetCurrentSession();
   state.pendingCrop = null;
   state.mode = 'capture';
   state.captureStream = stream;
   state.captureStartMs = Date.now();
+  state.capturePaused = false;
+  state.captureSourceUrl = preservedUrl;
+  state.liveCuesSinceCloudSync = 0;
+
+  if (dom.capturePauseBtn) {
+    dom.capturePauseBtn.textContent = '⏸ 暫停';
+    dom.capturePauseBtn.classList.remove('active');
+  }
 
   dom.stageMeta.classList.remove('hidden');
   dom.toggleTranscriptBtn.classList.remove('hidden');
   dom.captureToolbar.classList.remove('hidden');
   dom.captureStage.classList.remove('hidden');
-  dom.platformBadge.textContent = 'Chrome 分頁即時翻';
+  dom.platformBadge.textContent = floatingPip.isOpen ? '🪟 懸浮字幕即時翻' : 'Chrome 分頁即時翻';
   const trackLabel = stream.getVideoTracks()[0]?.label || '正在擷取的 Chrome 分頁';
   dom.videoTitle.textContent = trackLabel;
+
+  // Bind URL identity so live translated subtitles can auto-save to Google Drive Cloud Vault!
+  if (preservedUrl && /^https?:\/\//i.test(preservedUrl)) {
+    const parsedForId = parseVideoSource(preservedUrl);
+    computeUrlMediaIdentity(parsedForId, state.settings.targetLang)
+      .then((identity) => {
+        if (state.mode !== 'capture') return;
+        state.mediaIdentity = identity;
+        state.cacheKey = identity.mediaKey;
+        updateSubtitleSourceBadgeUI();
+        syncFloatingPip();
+      })
+      .catch(() => {});
+  }
 
   dom.captureVideo.srcObject = stream;
   dom.captureVideo.muted = true; // Avoid double echo since original Chrome tab is playing audio!
@@ -2980,6 +3178,9 @@ async function startTabCapture() {
   // Listen for user clicking Chrome's built-in "Stop sharing" button
   stream.getVideoTracks()[0]?.addEventListener('ended', () => {
     if (state.mode === 'capture') {
+      if (state.cues.length > 0 && isCloudConfigured(state.settings) && state.mediaIdentity) {
+        syncCurrentSubtitlesToCloud({ complete: false, silent: true });
+      }
       stopTabCaptureInternal();
       setStatus('idle', '分頁擷取已結束');
       showToast('已停止分頁擷取');
@@ -2987,6 +3188,7 @@ async function startTabCapture() {
   });
 
   await startLiveAudioPipeline();
+  syncFloatingPip({ needsPickTab: false });
 }
 
 async function startLiveAudioPipeline() {
@@ -3012,13 +3214,14 @@ async function startLiveAudioPipeline() {
     minChunkMs: 450,
     onLevel: (lvl) => {
       dom.audioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
+      floatingPip.updateLevel(lvl);
     },
     onVadChunk: (chunk) => {
-      if (state.mode !== 'capture') return;
+      if (state.mode !== 'capture' || state.capturePaused) return;
       enqueueVadTranslation(chunk);
     },
     onLivePcm16: (b64) => {
-      if (state.liveClient && state.liveClient.setupDone) {
+      if (state.liveClient && state.liveClient.setupDone && !state.capturePaused) {
         state.liveClient.sendAudioChunk(b64);
       }
     },
@@ -3042,6 +3245,7 @@ async function startLiveAudioPipeline() {
       if (original) {
         dom.subOrig.textContent = original;
       }
+      syncFloatingPip();
     };
     client.onTurnComplete = ({ original, translation }) => {
       if (translation || original) {
@@ -3095,8 +3299,9 @@ async function startLiveAudioPipeline() {
       });
       await state.audioCapture.startFromStream(state.captureStream, { mode: 'live' });
       dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '🎧 已連線！請播放影片，即時中文字幕將自動浮現';
-      dom.subOrig.textContent = '提示：可按上方「✂️ 框選鎖定主影片」只保留畫面最大主影片';
+      dom.subZh.textContent = '🎧 已連線！請直接在原影片按播放，即時中文字幕將自動浮現';
+      dom.subOrig.textContent = floatingPip.isOpen ? '直接留在原影片分頁觀看即可，不會自動暫停！' : '提示：若原網頁切分頁會暫停，點上方「🪟 懸浮字幕條」即可留在原網頁看！';
+      syncFloatingPip();
     } catch (err) {
       showToast(`3.8 Live 連線失敗（${err.message}），自動切換為分段超省模式`, 4500);
       state.settings.liveEngine = 'vad';
@@ -3111,8 +3316,9 @@ async function startLiveAudioPipeline() {
     await state.audioCapture.startFromStream(state.captureStream, { mode: 'vad' });
     setStatus('live', `🎙️ 分頁即時聽譯中（${state.settings.model}）`);
     dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = '🎧 正在聆聽分頁音訊！影片講話時將即時翻成中文字幕';
-    dom.subOrig.textContent = '提示：點上方「✂️ 框選鎖定主影片」可把側欄裁切掉，只看中間大影片';
+    dom.subZh.textContent = '🎧 正在聆聽分頁音訊！直接在原影片按播放即浮現中文字幕';
+    dom.subOrig.textContent = floatingPip.isOpen ? '直接留在原影片分頁觀看即可，不會自動暫停！' : '提示：若原網頁切分頁會暫停，點上方「🪟 懸浮字幕條」即可留在原網頁看！';
+    syncFloatingPip();
   } catch (err) {
     setStatus('error', err.message);
     showToast(err.message, 5000);
@@ -3160,6 +3366,7 @@ async function drainVadQueue() {
         if (original) {
           dom.subOrig.textContent = original;
         }
+        syncFloatingPip();
       },
     });
     if (myToken !== state.sessionToken || state.mode !== activeMode) return;
@@ -3186,6 +3393,7 @@ async function drainVadQueue() {
 
 function stopTabCaptureInternal() {
   state.liveQueue = [];
+  state.capturePaused = false;
   if (state.audioCapture) {
     state.audioCapture.stop();
     state.audioCapture = null;
@@ -3200,8 +3408,10 @@ function stopTabCaptureInternal() {
   }
   dom.captureVideo.srcObject = null;
   dom.audioMeterFill.style.width = '0%';
+  floatingPip.updateLevel(0);
   setCropMode(false);
   clearVideoCrop();
+  syncFloatingPip();
 }
 
 // ============================================================================
@@ -3677,7 +3887,30 @@ function bindEvents() {
     dom.videoUrlInput.focus();
   });
 
-  dom.tabCaptureBtn.addEventListener('click', () => startTabCapture());
+  dom.tabCaptureBtn.addEventListener('click', () => {
+    if (isDocumentPiPSupported()) {
+      openFloatingSubtitleBar({ promptPickTab: state.mode !== 'capture' });
+    } else {
+      startTabCapture();
+    }
+  });
+  dom.openPipFromCaptureBtn?.addEventListener('click', () => openFloatingSubtitleBar({ promptPickTab: false }));
+  dom.capturePauseBtn?.addEventListener('click', () => toggleCapturePause());
+  dom.fallbackOpenAndPipBtn?.addEventListener('click', async () => {
+    const targetUrl = state.source?.url || dom.openOriginalPageLink?.href || '';
+    // Start Document PiP synchronously while opener tab holds fresh user activation,
+    // and open the original video webpage right alongside it so user lands directly on the video!
+    const pipPromise = openFloatingSubtitleBar({ promptPickTab: true });
+    if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+      const opened = window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      if (!opened) {
+        dom.openOriginalPageLink?.classList.remove('hidden');
+        showToast('瀏覽器阻擋自動彈窗，請點「↗ 開啟原網頁」開啟影片分頁', 4500);
+      }
+    }
+    await pipPromise;
+  });
+  dom.fallbackPipOnlyBtn?.addEventListener('click', () => openFloatingSubtitleBar({ promptPickTab: true }));
   dom.fallbackCaptureBtn.addEventListener('click', () => startTabCapture());
 
   dom.localFileBtn.addEventListener('click', () => dom.localFileInput.click());
@@ -3906,6 +4139,9 @@ function bindEvents() {
     showToast('已還原完整分頁畫面');
   });
   dom.stopCaptureBtn.addEventListener('click', () => {
+    if (state.cues.length > 0 && isCloudConfigured(state.settings) && state.mediaIdentity) {
+      syncCurrentSubtitlesToCloud({ complete: false, silent: true });
+    }
     stopTabCaptureInternal();
     setStatus('idle', '已停止分頁擷取');
   });
@@ -3983,6 +4219,13 @@ function bindEvents() {
   });
 
   dom.exportSrtBtn.addEventListener('click', () => exportSrtFile());
+  dom.floatingPipBtn?.addEventListener('click', () => {
+    if (floatingPip.isOpen) {
+      floatingPip.close();
+    } else {
+      openFloatingSubtitleBar({ promptPickTab: state.mode === 'empty' || state.mode === 'webpage' });
+    }
+  });
 
   dom.fullscreenBtn.addEventListener('click', () => {
     if (document.fullscreenElement) {

@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.8.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.9.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.8</span>
+            <span class="version-tag">v1.9</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -103,8 +103,8 @@
       </form>
 
       <div class="source-quick-actions">
-        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕">
-          <span>🖥️ 擷取 Chrome 分頁即時翻</span>
+        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="彈出永遠置頂的透明懸浮中文字幕條，直接留在原本的影片網頁上觀看與操作播放器（絕不自動暫停！）">
+          <span>🪟 懸浮字幕看網頁</span>
         </button>
         <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
           <span>📁 讀取影音檔</span>
@@ -173,6 +173,12 @@
                 <option value="vad">⚡ 極速串流（動態 VAD・超省）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
               </select>
+              <button type="button" class="mini-btn pip-accent-mini" id="openPipFromCaptureBtn" title="彈出永遠置頂的透明懸浮字幕條，可直接回原影片分頁觀看、不再自動暫停！">
+                🪟 懸浮字幕條
+              </button>
+              <button type="button" class="mini-btn" id="capturePauseBtn" title="暫停／繼續即時語音翻譯">
+                ⏸ 暫停
+              </button>
               <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊">
                 ✂️ 框選鎖定主影片
               </button>
@@ -280,18 +286,24 @@
             <!-- Webpage Fallback Overlay (for non-embeddable URLs) -->
             <div id="webpageFallback" class="webpage-fallback hidden">
               <div class="fallback-card">
-                <div class="fallback-icon">🌐</div>
-                <h3>此網站不允許外部直接嵌入播放</h3>
-                <p id="webpageFallbackDesc">瀏覽器安全規範會阻擋一般網頁直接嵌入第三方影音頁面。請用 2 步驟就能看中文字幕：</p>
+                <div class="fallback-icon">🪟</div>
+                <h3>改用「置頂懸浮字幕條」直接在原網頁看（絕不暫停！）</h3>
+                <p id="webpageFallbackDesc">此網站禁止外部嵌入，且切離分頁時常會自動暫停。改用懸浮字幕條只需 2 步，直接操作原播放器超順手：</p>
                 <ol class="fallback-steps">
-                  <li>點下方按鈕在新分頁開啟並播放該影片</li>
-                  <li>回到這裡點 <strong>「🖥️ 擷取 Chrome 分頁即時翻」</strong>，選取剛才的分頁並勾選「分享分頁音訊」，再用「✂️ 框選鎖定主影片」裁切出最大主畫面即可！</li>
+                  <li>點下方按鈕：自動開啟原影片網頁並彈出<strong>永遠置頂的透明字幕條</strong></li>
+                  <li>在原影片網頁上點懸浮條的 <strong>「🎙️ 選取這個影片分頁」</strong>（勾選「分享分頁音訊」）後按播放，中文字幕就會浮在影片下方，不會再暫停！</li>
                 </ol>
                 <div class="fallback-actions">
-                  <button type="button" class="primary-btn" id="fallbackCaptureBtn">
-                    🖥️ 擷取分頁即時翻譯
+                  <button type="button" class="primary-btn" id="fallbackOpenAndPipBtn">
+                    🪟 開啟原網頁＋彈出懸浮字幕條（推薦）
                   </button>
-                  <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn">
+                  <button type="button" class="secondary-btn" id="fallbackPipOnlyBtn">
+                    🪟 已開原網頁・直接彈出懸浮字幕條
+                  </button>
+                  <button type="button" class="secondary-btn" id="fallbackCaptureBtn">
+                    🖥️ 改在目前分頁鏡像擷取
+                  </button>
+                  <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn hidden">
                     ↗ 開啟原網頁
                   </a>
                 </div>
@@ -360,6 +372,9 @@
                 </button>
                 <button type="button" class="ctrl-btn" id="exportSrtBtn" title="下載目前所有已翻譯字幕為 .srt 字幕檔">
                   ⬇ .SRT
+                </button>
+                <button type="button" class="ctrl-btn" id="floatingPipBtn" title="彈出永遠置頂的透明懸浮中文字幕條（看任意網頁或本機影片皆可用）">
+                  🪟 懸浮字幕
                 </button>
                 <button type="button" class="ctrl-btn" id="fullscreenBtn" title="全螢幕觀看（保留中文字幕，快捷鍵 F）">
                   ⛶ 全螢幕
@@ -598,6 +613,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.8.0"></script>
+  <script type="module" src="./app.js?v=1.9.0"></script>
 </body>
 </html>
