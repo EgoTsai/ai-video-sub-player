@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.9.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.10.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.9.2</span>
+            <span class="version-tag">v1.10.0</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -104,8 +104,8 @@
       </form>
 
       <div class="source-quick-actions">
-        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="彈出永遠置頂的透明懸浮中文字幕條，直接留在原本的影片網頁上觀看與操作播放器（絕不自動暫停！）">
-          <span>🪟 懸浮字幕看網頁</span>
+        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="彈出置頂「3 秒同步緩衝劇院」實現 0.0 秒精準對嘴中文字幕（原分頁自動靜音且絕不暫停，也可一鍵切回輕量字幕條）">
+          <span>📺 同步劇院看網頁</span>
         </button>
         <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
           <span>📁 讀取影音檔</span>
@@ -170,13 +170,22 @@
               </div>
             </div>
             <div class="capture-controls">
+              <button type="button" class="mini-btn active" id="captureSyncModeBtn" title="切換「📺 3 秒緩衝對嘴（0.0 秒精準同步）」或「🪟 原網頁直看（零延遲操作）」">
+                📺 3秒對嘴：開
+              </button>
+              <select id="captureDelaySelect" class="mini-select" title="調整影音同步緩衝秒數">
+                <option value="2">⏱ 2秒緩衝</option>
+                <option value="3" selected>⏱ 3秒緩衝（推薦）</option>
+                <option value="4">⏱ 4秒緩衝</option>
+                <option value="5">⏱ 5秒緩衝</option>
+              </select>
               <select id="liveEngineSelect" class="mini-select" title="選擇即時翻譯引擎">
                 <option value="live-translate">🌐 3.5 Live Translate（連續極速同步・推薦）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
                 <option value="vad">⚡ 極速串流（短分段低延遲・最省）</option>
               </select>
-              <button type="button" class="mini-btn pip-accent-mini" id="openPipFromCaptureBtn" title="彈出永遠置頂的透明懸浮字幕條，可直接回原影片分頁觀看、不再自動暫停！">
-                🪟 懸浮字幕條
+              <button type="button" class="mini-btn pip-accent-mini" id="openPipFromCaptureBtn" title="彈出永遠置頂的 3 秒同步劇院／懸浮字幕視窗，直接留在原影片分頁上方、絕不自動暫停！">
+                📺 懸浮劇院
               </button>
               <button type="button" class="mini-btn" id="capturePauseBtn" title="暫停／繼續即時語音翻譯">
                 ⏸ 暫停
@@ -289,22 +298,22 @@
             <!-- Webpage Fallback Overlay (for non-embeddable URLs) -->
             <div id="webpageFallback" class="webpage-fallback hidden">
               <div class="fallback-card">
-                <div class="fallback-icon">🪟</div>
-                <h3>改用「置頂懸浮字幕條」直接在原網頁看（絕不暫停！）</h3>
-                <p id="webpageFallbackDesc">此網站禁止外部嵌入，且切離分頁時常會自動暫停。改用懸浮字幕條只需 2 步，直接操作原播放器超順手：</p>
+                <div class="fallback-icon">📺</div>
+                <h3>改用「3 秒同步緩衝劇院」0.0 秒精準對嘴（絕不暫停！）</h3>
+                <p id="webpageFallbackDesc">此網站禁止外部嵌入，且切離分頁時常會自動暫停。改用「3 秒同步緩衝劇院」自動把原分頁靜音、畫面與聲音同步緩衝 3 秒，讓 AI 提前翻完、達成真正 0.0 秒對嘴中文字幕：</p>
                 <ol class="fallback-steps">
-                  <li>點下方按鈕：自動開啟原影片網頁並彈出<strong>永遠置頂的透明字幕條</strong></li>
-                  <li>在原影片網頁上點懸浮條的 <strong>「🎙️ 選取這個影片分頁」</strong>（勾選「分享分頁音訊」）後按播放，中文字幕就會浮在影片下方，不會再暫停！</li>
+                  <li>點下方按鈕：自動開啟原影片網頁並彈出<strong>置頂懸浮同步視窗</strong></li>
+                  <li>在原網頁按「播放」後，點懸浮視窗的 <strong>「📺 選取影片分頁（3 秒緩衝・0 秒對嘴）」</strong>（勾選「分享分頁音訊」），3 秒後即可看 0.0 秒完美對嘴的中文字幕！（也可隨時一鍵切回輕量字幕條）</li>
                 </ol>
                 <div class="fallback-actions">
                   <button type="button" class="primary-btn" id="fallbackOpenAndPipBtn">
-                    🪟 開啟原網頁＋彈出懸浮字幕條（推薦）
+                    📺 開啟原網頁＋3 秒對嘴劇院（推薦）
                   </button>
                   <button type="button" class="secondary-btn" id="fallbackPipOnlyBtn">
-                    🪟 已開原網頁・直接彈出懸浮字幕條
+                    📺 已開原網頁・直接彈出劇院
                   </button>
                   <button type="button" class="secondary-btn" id="fallbackCaptureBtn">
-                    🖥️ 改在目前分頁鏡像擷取
+                    🖥️ 改在目前分頁同步播放
                   </button>
                   <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn hidden">
                     ↗ 開啟原網頁
@@ -616,6 +625,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.9.2"></script>
+  <script type="module" src="./app.js?v=1.10.0"></script>
 </body>
 </html>

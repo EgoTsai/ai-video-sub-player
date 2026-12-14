@@ -160,6 +160,7 @@ export class StreamAudioCapture {
     this.ctx = null;
     this.sourceNode = null;
     this.workletNode = null;
+    this.monitorGainNode = null;
     this.sampleRate = 48000;
     this.running = false;
     this.paused = false;
@@ -250,10 +251,25 @@ export class StreamAudioCapture {
     };
 
     this.sourceNode.connect(this.workletNode);
-    if (monitorPlayback) {
-      this.sourceNode.connect(this.ctx.destination);
-    }
+    this.monitorGainNode = this.ctx.createGain();
+    this.monitorGainNode.gain.value = monitorPlayback ? 1 : 0;
+    this.sourceNode.connect(this.monitorGainNode);
+    this.monitorGainNode.connect(this.ctx.destination);
     this.running = true;
+  }
+
+  /**
+   * Instant glitch-free toggle of 0ms live pass-through monitoring
+   * (used when switching between Sync Delay Theater and Direct Subtitle Bar
+   * while `suppressLocalAudioPlayback: true` keeps the original tab muted).
+   */
+  setMonitorPlayback(enabled) {
+    if (!this.monitorGainNode || !this.ctx) return;
+    try {
+      this.monitorGainNode.gain.setTargetAtTime(enabled ? 1 : 0, this.ctx.currentTime, 0.015);
+    } catch {
+      this.monitorGainNode.gain.value = enabled ? 1 : 0;
+    }
   }
 
   /**
@@ -363,7 +379,8 @@ export class StreamAudioCapture {
 
       if (isVoice) {
         this.speaking = true;
-        this.speechStartTs = now;
+        const preRollMs = (this.preRollSamples / this.sampleRate) * 1000;
+        this.speechStartTs = Math.max(0, now - preRollMs);
         this.lastVoiceTs = now;
         this.activeBuffers = this.preRoll.slice();
         this.activeSamples = this.preRollSamples;
@@ -394,6 +411,8 @@ export class StreamAudioCapture {
   _flushVadSegment() {
     const buffers = this.activeBuffers;
     const sampleCount = this.activeSamples;
+    const startPerfMs = this.speechStartTs || performance.now();
+    const endPerfMs = this.lastVoiceTs || performance.now();
     this.activeBuffers = [];
     this.activeSamples = 0;
     this.speaking = false;
@@ -412,6 +431,8 @@ export class StreamAudioCapture {
         base64: wavBase64,
         mimeType: 'audio/wav',
         durationSec: trimmed.length / this.sampleRate,
+        speechStartPerfMs: startPerfMs,
+        speechEndPerfMs: Math.max(startPerfMs + 250, endPerfMs),
       });
     }
   }
@@ -447,6 +468,11 @@ export class StreamAudioCapture {
       // ignore
     }
     try {
+      this.monitorGainNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
       this.sourceNode?.disconnect();
     } catch {
       // ignore
@@ -457,6 +483,7 @@ export class StreamAudioCapture {
       // ignore
     }
     this.workletNode = null;
+    this.monitorGainNode = null;
     this.sourceNode = null;
     this.ctx = null;
     this._resetBuffers();
