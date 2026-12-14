@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v2.0</span>
+            <span class="version-tag">v2.1</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -95,22 +95,13 @@
       </form>
 
       <div class="source-quick-actions">
-        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
+        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕並存雲端">
           <span>📁 讀取影音檔</span>
-        </button>
-        <button type="button" class="secondary-btn import-sub-btn" id="importSubTopBtn" title="匯入既有的 .srt / .vtt / .ass 字幕檔（外文字幕會自動轉成繁體中文並綁定存雲端）">
-          <span>📥 匯入字幕檔</span>
         </button>
         <input
           type="file"
           id="localFileInput"
           accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.avi,.m4v,.mp3,.m4a,.wav,.flac,.ogg,.aac"
-          class="hidden"
-        />
-        <input
-          type="file"
-          id="importSubFileInput"
-          accept=".srt,.vtt,.ass,.ssa,.json,text/plain"
           class="hidden"
         />
       </div>
@@ -187,8 +178,8 @@
                 </div>
                 <div class="feature-card">
                   <div class="feature-icon">☁️</div>
-                  <h3>3. 雲端自動媒合・匯入外文也秒翻中文</h3>
-                  <p>下次播放自動從 Google Drive 套用對應字幕（$0 重複花費）；匯入外文 <code>.SRT</code> 亦自動翻成台灣繁中並綁定雲端。</p>
+                  <h3>3. 全自動雲端存檔＆媒合配對</h3>
+                  <p>產生的中文字幕一律自動存到 Google Drive；下次播放自動比對媒合、秒速套用，完全不需手動上傳下載，`$0` 重複花費。</p>
                 </div>
               </div>
             </div>
@@ -262,15 +253,15 @@
             <!-- Protected Webpage Notice Overlay (for CORS / anti-bot sites where background extraction is blocked) -->
             <div id="webpageFallback" class="webpage-fallback hidden">
               <div class="fallback-card">
-                <div class="fallback-icon" id="webpageFallbackIcon">🔒</div>
-                <h3 id="webpageFallbackTitle">此網站受跨網域／防爬蟲保護，無法在背景抽取音軌</h3>
-                <p id="webpageFallbackDesc">純網頁無法直接讀取此網站的影片串流來背景產生字幕；但系統仍會自動為此網址比對 Google Drive 雲端字幕庫！</p>
+                <div class="fallback-icon" id="webpageFallbackIcon">☁️</div>
+                <h3 id="webpageFallbackTitle">正在從 Google Drive 自動媒合此網址字幕...</h3>
+                <p id="webpageFallbackDesc">系統正在自動查詢雲端字幕庫，比對是否有已存檔的對應中文字幕...</p>
                 <div class="fallback-actions">
-                  <button type="button" class="primary-btn" id="fallbackImportSubBtn">
-                    📥 匯入字幕檔並綁定此網址存雲端
+                  <button type="button" class="primary-btn" id="fallbackLocalFileBtn">
+                    📁 讀取本機影音檔（自動產字幕並存雲端）
                   </button>
-                  <button type="button" class="secondary-btn" id="fallbackLocalFileBtn">
-                    📁 改選本機影音檔（背景自動產字幕）
+                  <button type="button" class="secondary-btn" id="fallbackOpenVaultBtn">
+                    ☁️ 開啟雲端字幕庫
                   </button>
                   <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn">
                     ↗ 開啟原網頁
@@ -329,9 +320,6 @@
               <div class="ctrl-group">
                 <button type="button" class="ctrl-btn generate-sub-btn hidden" id="generateFullSubBtn" title="背景產生整部影片的完整 .srt 字幕檔並自動上傳雲端">
                   ✨ 產生完整字幕
-                </button>
-                <button type="button" class="ctrl-btn" id="importSubBtn" title="匯入 .srt / .vtt / .ass 字幕檔，匯入後自動停用 AI 生成並同步雲端">
-                  📥 匯入字幕
                 </button>
                 <button type="button" class="ctrl-btn hidden" id="pretransPauseBtn" title="暫停或繼續背景產生字幕">
                   ⏸ 暫停
@@ -544,6 +532,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=2.0.0"></script>
+  <script type="module" src="./app.js?v=2.1.0"></script>
 </body>
 </html>

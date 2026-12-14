@@ -1,26 +1,23 @@
 /**
- * app.js — Main Controller for 影譯字幕 v2.0
+ * app.js — Main Controller for 影譯字幕 v2.1
  *
- * Clean, zero-live-streaming architecture focused on 5 core workflows:
- *  1. 讀取影音檔（本機 MP4/MKV/WEBM/MOV/MP3/M4A/WAV，0 延遲背景產生完整字幕）
+ * 100% Cloud-Automated Architecture:
+ *  1. 讀取影音檔（本機 MP4/MKV/WEBM/MOV/MP3/M4A/WAV，0 延遲背景產生完整字幕並存雲端）
  *  2. 讀取影片網址（▶ 載入並播放 / ✨ 僅產生字幕存雲端・免播放）
- *  3. 匯出 / 匯入字幕檔（.SRT / .VTT / .ASS，外文字幕自動翻譯成台灣繁體中文）
- *  4. 自動上傳字幕檔至 Google Drive 雲端字幕庫（附防漏單排隊機制）
- *  5. 自動媒合影片與對應字幕（下次播放免手動上傳下載、自動套用雲端字幕）
+ *  3. 匯出 .SRT 字幕備份
+ *  4. 產生的字幕一律自動上傳至 Google Drive 雲端字幕庫
+ *  5. 下次開啟自動從 Google Drive 媒合配對並套用字幕（免手動匯入／上傳／下載）
  */
 
 import { parseVideoSource } from './url-parser.js?v=1.5.0';
 import {
   USD_TO_TWD,
-  TARGET_LANGUAGES,
   normalizeChineseTargetLang,
-  cuesNeedChineseTranslation,
   calculateUsageCostUsd,
   setUsageObserver,
   translateYouTubeSegment,
   translateAudioSegmentWithTimestamps,
   translateDirectMediaUrl,
-  translateCuesBatchToChinese,
   testGeminiApiKey,
   redactSecrets,
 } from './gemini-client.js?v=2.0.0';
@@ -30,7 +27,6 @@ import {
   sliceLocalAudioToWavBase64,
 } from './audio-capture.js?v=1.10.0';
 import {
-  parseSubtitleFile,
   serializeCuesToSrt,
   computeLocalFileFingerprint,
   computeUrlMediaIdentity,
@@ -119,9 +115,8 @@ const state = {
   source: null,
   cacheKey: '',
   mediaIdentity: null, // { mediaKey, fingerprint, videoId, canonicalUrl, fileName, fileSize, targetLang }
-  subtitleSource: 'none', // 'none' | 'imported' | 'cloud-complete' | 'local-complete' | 'ai-generating'
-  importedSubtitleLock: false, // TRUE once full/imported subtitle is loaded -> skips AI generation!
-  pendingImportedSub: null, // Holds .srt cues imported before a video/URL is loaded
+  subtitleSource: 'none', // 'none' | 'cloud-complete' | 'local-complete' | 'ai-generating'
+  importedSubtitleLock: false, // TRUE once complete cloud/local subtitle is matched -> skips AI generation!
   fullSubGenActive: false,
   duration: 0,
   cues: [], // sorted [{ start, end, original, translation }]
@@ -197,9 +192,7 @@ const dom = {
   loadUrlBtn: $('loadUrlBtn'),
   generateUrlSubBtn: $('generateUrlSubBtn'),
   localFileBtn: $('localFileBtn'),
-  importSubTopBtn: $('importSubTopBtn'),
   localFileInput: $('localFileInput'),
-  importSubFileInput: $('importSubFileInput'),
 
   apiKeyBanner: $('apiKeyBanner'),
   openSettingsFromBannerBtn: $('openSettingsFromBannerBtn'),
@@ -252,8 +245,8 @@ const dom = {
   webpageFallbackIcon: $('webpageFallbackIcon'),
   webpageFallbackTitle: $('webpageFallbackTitle'),
   webpageFallbackDesc: $('webpageFallbackDesc'),
-  fallbackImportSubBtn: $('fallbackImportSubBtn'),
   fallbackLocalFileBtn: $('fallbackLocalFileBtn'),
+  fallbackOpenVaultBtn: $('fallbackOpenVaultBtn'),
   openOriginalPageLink: $('openOriginalPageLink'),
 
   subtitleDock: $('subtitleDock'),
@@ -276,7 +269,6 @@ const dom = {
   offsetResetBtn: $('offsetResetBtn'),
   offsetPlusBtn: $('offsetPlusBtn'),
   generateFullSubBtn: $('generateFullSubBtn'),
-  importSubBtn: $('importSubBtn'),
   pretransPauseBtn: $('pretransPauseBtn'),
   retransChunkBtn: $('retransChunkBtn'),
   exportSrtBtn: $('exportSrtBtn'),
@@ -502,8 +494,6 @@ function updateSubtitleSourceBadgeUI() {
   if (state.subtitleSource === 'cloud-complete') {
     dom.subSourceBadge.classList.add('cloud');
     dom.subSourceBadge.textContent = '☁️ 雲端自動套用（$0）';
-  } else if (state.subtitleSource === 'imported') {
-    dom.subSourceBadge.textContent = '📥 已匯入字幕檔';
   } else if (state.subtitleSource === 'local-complete') {
     dom.subSourceBadge.textContent = '✅ 完整字幕就緒';
   } else if (state.subtitleSource === 'ai-generating') {
@@ -1004,69 +994,13 @@ function applyImportedOrMatchedSubtitles({
     state.cloudSyncedCueCount = state.cues.length;
     setStatus('ready', `☁️ 雲端自動媒合成功・已自動套用 ${state.cues.length} 句完整字幕（$0）`);
     showToast(`☁️ 雲端自動媒合成功！已套用 ${state.cues.length} 句中文字幕（免重翻）`, 4200);
-  } else if (source === 'local-complete') {
-    setStatus('ready', `✅ 已載入完整字幕（${state.cues.length} 句・$0）`);
-    showToast(`⚡ 已自動套用本機完整字幕（${state.cues.length} 句）`, 3600);
   } else {
-    setStatus('ready', `📥 已匯入字幕檔「${label || 'SRT'}」（${state.cues.length} 句）`);
-    showToast(`📥 已匯入 ${state.cues.length} 句字幕！`, 4200);
+    setStatus('ready', `✅ 已載入完整字幕（${state.cues.length} 句・$0）`);
+    showToast(`⚡ 已自動套用完整字幕（${state.cues.length} 句）`, 3600);
   }
 
   if (state.cacheKey) {
     saveSubtitleCache({ complete: true, syncCloud: syncToCloud });
-  }
-}
-
-async function importSubtitleFromFile(file) {
-  if (!file) return;
-  try {
-    const text = await file.text();
-    let cues = parseSubtitleFile(text, file.name);
-    if (!cues || cues.length === 0) {
-      showToast('⚠️ 無法從這個檔案解析出有效字幕，請確認是標準 .srt / .vtt / .ass 檔', 4500);
-      return;
-    }
-
-    // Auto-detect foreign subtitle file -> automatically translate all lines to Chinese preserving timestamps!
-    if (cuesNeedChineseTranslation(cues)) {
-      if (state.settings.apiKey) {
-        setStatus('working', `🌐 偵測到外文字幕檔，自動翻譯成中文中（0/${cues.length} 句）...`);
-        showToast(`🌐 偵測到外文字幕檔（共 ${cues.length} 句），自動翻譯成中文並保留原時間軸...`, 4500);
-        cues = await translateCuesBatchToChinese({
-          apiKey: state.settings.apiKey,
-          model: state.settings.model,
-          cues,
-          targetLang: state.settings.targetLang,
-          glossary: state.settings.glossary,
-          onProgress: (done, total) => {
-            setStatus('working', `🌐 外文字幕檔自動翻譯成中文中（${done}/${total} 句）...`);
-          },
-        });
-      } else {
-        showToast('偵測到外文字幕檔；設定 Gemini API Key 後匯入即自動全轉繁體中文！', 5000);
-      }
-    }
-
-    const shouldSyncCloud = Boolean(state.cacheKey && isCloudConfigured(state.settings));
-    applyImportedOrMatchedSubtitles({
-      cues,
-      source: 'imported',
-      label: file.name,
-      syncToCloud: shouldSyncCloud,
-    });
-
-    if (state.mode === 'empty') {
-      state.pendingImportedSub = { cues: state.cues.slice(), label: file.name };
-      dom.stageMeta.classList.remove('hidden');
-      dom.toggleTranscriptBtn.classList.remove('hidden');
-      dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = `📥 已匯入 ${cues.length} 句中文字幕！請載入影片檔或貼上網址即可自動套用並存雲端`;
-      dom.subOrig.textContent = '載入對應影音後會自動綁定並上傳 Google Drive';
-    } else if (shouldSyncCloud) {
-      showToast(`📥 已匯入 ${cues.length} 句中文字幕並自動存至 Google Drive 綁定此影片！`, 4500);
-    }
-  } catch (err) {
-    showToast(`讀取字幕檔失敗：${err.message}`, 4500);
   }
 }
 
@@ -1590,7 +1524,7 @@ async function runPreTranslationLoop(token) {
     setStatus('error', '請先設定 Gemini API Key 以開始產生字幕');
     if (state.cues.length === 0) {
       dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '請點右上角 ⚙️ 貼上 Gemini API Key，或直接「📥 匯入字幕」';
+      dom.subZh.textContent = '請點右上角 ⚙️ 貼上 Gemini API Key 以自動產生中文字幕並存雲端';
       dom.subOrig.textContent = '（若已在「隨身口譯官」設定過金鑰，會自動沿用）';
     }
     dom.apiKeyBanner.classList.remove('hidden');
@@ -2039,26 +1973,13 @@ async function loadFromUrl(rawInput, { providedTitle = '', headless = false } = 
     state.mode = 'webpage';
     dom.webpageFallback.classList.remove('hidden');
     dom.openOriginalPageLink.href = parsed.url;
-    dom.webpageFallbackIcon.textContent = '🔒';
-    dom.webpageFallbackTitle.textContent = `${parsed.platformLabel} 受跨域／防爬蟲保護，無法免播放背景抽音`;
-    dom.webpageFallbackDesc.textContent =
-      '純網頁無法在背景讀取此網站的受保護串流來自動產生字幕；但系統會自動比對 Google Drive 雲端字幕庫，也可匯入現成 .SRT 字幕檔綁定此網址存至雲端。';
+    dom.webpageFallbackIcon.textContent = '☁️';
+    dom.webpageFallbackTitle.textContent = `正在從 Google Drive 自動媒合 ${parsed.platformLabel} 字幕...`;
+    dom.webpageFallbackDesc.textContent = '正在查詢雲端字幕庫，檢查是否已有這部影片的中文字幕紀錄...';
     setStatus('working', `☁️ 正在比對 ${parsed.platformLabel} 雲端字幕庫...`);
   }
 
-  // Always auto-match Cloud Subtitle Vault & IndexedDB!
-  if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
-    const pending = state.pendingImportedSub;
-    state.pendingImportedSub = null;
-    applyImportedOrMatchedSubtitles({
-      cues: pending.cues,
-      source: 'imported',
-      label: pending.label,
-      syncToCloud: isCloudConfigured(state.settings),
-    });
-    return;
-  }
-
+  // Always auto-match Cloud Subtitle Vault & IndexedDB first!
   const matched = await lookupBestCachedSubtitle(webIdentity);
   if (myToken !== state.sessionToken) return;
   if (matched && matched.cues.length > 0) {
@@ -2073,19 +1994,23 @@ async function loadFromUrl(rawInput, { providedTitle = '', headless = false } = 
       dom.webpageFallbackIcon.textContent = '☁️';
       dom.webpageFallbackTitle.textContent = `已從雲端自動媒合到 ${matched.cues.length} 句中文字幕！`;
       dom.webpageFallbackDesc.textContent =
-        '完整雙語字幕已載入右側時間軸（可搜尋、複製或匯出 .SRT）；若想直接在播放器內同步觀看，可讀取對應本機影音檔。';
+        '完整雙語字幕已自動從 Google Drive 載入至右側時間軸（可搜尋、複製或匯出 .SRT）；若有對應本機影音檔可直接讀取同步播放。';
     }
     return;
   }
 
   if (state.mode === 'embed') {
     dom.subZh.textContent = `已載入 ${parsed.platformLabel} 主影片（雲端尚無對應字幕）`;
-    dom.subOrig.textContent = '此平台無法在背景直接抽音，可點「📥 匯入字幕」綁定此網址並自動存至雲端';
-    setStatus('ready', `已載入 ${parsed.platformLabel}（可匯入字幕並綁定存雲端）`);
+    dom.subOrig.textContent = '此平台受跨網域限制無法背景抽音；YouTube、直連影音網址與本機影音檔可自動產生字幕並存雲端';
+    setStatus('ready', `已載入 ${parsed.platformLabel}（雲端尚無對應字幕）`);
   } else {
-    dom.subZh.textContent = '此網站受保護無法免播放抽音；支援「📥 匯入字幕存雲端」或改用 YouTube／本機影音檔';
+    dom.webpageFallbackIcon.textContent = '🔒';
+    dom.webpageFallbackTitle.textContent = `${parsed.platformLabel} 受跨域／防爬蟲保護，無法免播放背景抽音`;
+    dom.webpageFallbackDesc.textContent =
+      '雲端字幕庫目前尚無此網址的字幕，且純網頁受瀏覽器安全限制無法直接讀取此網站音軌；支援 YouTube 網址、直連影音網址或本機影音檔自動產生字幕並存雲端。';
+    dom.subZh.textContent = '雲端尚無此網址字幕；純網頁無法從防爬蟲網站免播放抽音';
     dom.subOrig.textContent = 'YouTube 網址、直連 .mp4/.mp3 網址與本機影音檔皆支援免播放自動產字幕並存雲端';
-    setStatus('ready', `雲端尚無 ${parsed.platformLabel} 字幕（可匯入 .SRT 綁定存雲端）`);
+    setStatus('ready', `雲端尚無 ${parsed.platformLabel} 字幕`);
   }
   updateSubtitleSourceBadgeUI();
 }
@@ -2133,46 +2058,34 @@ async function mountYouTubeSource(parsed, providedTitle, { headless = false } = 
     });
   }
 
-  // Step 1: Check pre-imported .srt or auto-match Cloud Subtitle Vault + IndexedDB!
+  // Step 1: Auto-match Cloud Subtitle Vault + IndexedDB!
   let matchedComplete = false;
-  if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
-    const pending = state.pendingImportedSub;
-    state.pendingImportedSub = null;
-    matchedComplete = true;
-    applyImportedOrMatchedSubtitles({
-      cues: pending.cues,
-      source: 'imported',
-      label: pending.label,
-      syncToCloud: isCloudConfigured(state.settings),
-    });
-  } else {
-    const matched = await lookupBestCachedSubtitle(identity, `yt_${parsed.videoId}_${state.settings.targetLang}`);
-    if (myToken !== state.sessionToken) return;
+  const matched = await lookupBestCachedSubtitle(identity, `yt_${parsed.videoId}_${state.settings.targetLang}`);
+  if (myToken !== state.sessionToken) return;
 
-    if (matched && matched.cues.length > 0) {
-      if (matched.complete) {
-        matchedComplete = true;
-        applyImportedOrMatchedSubtitles({
-          cues: matched.cues,
-          source: matched.from === 'cloud' ? 'cloud-complete' : 'local-complete',
-          detectedLang: matched.detectedLang,
-          duration: matched.duration,
-          syncToCloud: Boolean(matched.needsCloudUpload),
-        });
-      } else {
-        state.cues = matched.cues;
-        state.duration = matched.duration || 0;
-        if (matched.detectedLang) updateLangBadge(matched.detectedLang);
-        const doneIdx = matched.chunkSec === state.settings.chunkSec ? matched.doneIndices || [] : [];
-        initSegments(state.duration, doneIdx);
-        renderTranscriptList();
-        showToast(
-          matched.from === 'cloud'
-            ? `☁️ 已從雲端接續進度（${state.cues.length} 句），自動補完剩餘段落`
-            : `⚡ 已從本機接續進度（${state.cues.length} 句），自動補完剩餘段落`,
-          3600
-        );
-      }
+  if (matched && matched.cues.length > 0) {
+    if (matched.complete) {
+      matchedComplete = true;
+      applyImportedOrMatchedSubtitles({
+        cues: matched.cues,
+        source: matched.from === 'cloud' ? 'cloud-complete' : 'local-complete',
+        detectedLang: matched.detectedLang,
+        duration: matched.duration,
+        syncToCloud: Boolean(matched.needsCloudUpload),
+      });
+    } else {
+      state.cues = matched.cues;
+      state.duration = matched.duration || 0;
+      if (matched.detectedLang) updateLangBadge(matched.detectedLang);
+      const doneIdx = matched.chunkSec === state.settings.chunkSec ? matched.doneIndices || [] : [];
+      initSegments(state.duration, doneIdx);
+      renderTranscriptList();
+      showToast(
+        matched.from === 'cloud'
+          ? `☁️ 已從雲端接續進度（${state.cues.length} 句），自動補完剩餘段落`
+          : `⚡ 已從本機接續進度（${state.cues.length} 句），自動補完剩餘段落`,
+        3600
+      );
     }
   }
 
@@ -2401,19 +2314,7 @@ async function mountDirectOrHlsVideo(parsed, { headless = false } = {}) {
     }
   }
 
-  // Step 1: Pre-imported .srt or Cloud Auto-Match!
-  if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
-    const pending = state.pendingImportedSub;
-    state.pendingImportedSub = null;
-    applyImportedOrMatchedSubtitles({
-      cues: pending.cues,
-      source: 'imported',
-      label: pending.label,
-      syncToCloud: isCloudConfigured(state.settings),
-    });
-    return;
-  }
-
+  // Step 1: Cloud Auto-Match!
   const matched = await lookupBestCachedSubtitle(identity);
   if (myToken !== state.sessionToken) return;
   if (matched && matched.cues.length > 0 && matched.complete) {
@@ -2433,7 +2334,7 @@ async function mountDirectOrHlsVideo(parsed, { headless = false } = {}) {
     return;
   }
 
-  dom.subZh.textContent = '影片已就緒！可點「✨ 產生完整字幕」或「📥 匯入字幕」並存雲端';
+  dom.subZh.textContent = '影片已就緒！點「✨ 產生完整字幕」即可自動產生並存至雲端';
   dom.subOrig.textContent = '下次載入同網址時將自動從 Google Drive 套用已存字幕';
   setStatus('ready', `已載入 ${parsed.platformLabel}`);
   updateSubtitleSourceBadgeUI();
@@ -2525,7 +2426,7 @@ async function startDirectUrlSubtitleGeneration(parsed, myToken) {
     setStatus('error', `直連網址產字幕失敗：${msg}`);
     dom.subZh.classList.remove('interim');
     dom.subZh.textContent = `⚠️ 無法背景讀取此網址（可能受權限或 15MB 限制）：${msg}`;
-    dom.subOrig.textContent = '建議改用 YouTube 網址、或先用「📁 讀取影音檔」／「📥 匯入字幕」綁定雲端';
+    dom.subOrig.textContent = '建議改用 YouTube 網址或「📁 讀取影音檔」自動產生字幕並存雲端';
     if (state.headlessMode) {
       dom.headlessModePill.textContent = '⚠️ 無法背景讀取此直連網址';
       dom.headlessStats.textContent = msg;
@@ -2562,9 +2463,7 @@ function updateLocalToolbarUI() {
     dom.localModeLabel.textContent =
       state.subtitleSource === 'cloud-complete'
         ? '☁️ 已自動套用雲端完整字幕（0 延遲・$0 費用）'
-        : state.subtitleSource === 'imported'
-          ? '📥 已匯入字幕檔（0 延遲・$0 費用）'
-          : '✅ 完整字幕已就緒（0 延遲・$0 費用）';
+        : '✅ 完整字幕已就緒（0 延遲・$0 費用）';
     dom.localRealtimeToggleBtn.classList.add('hidden');
   } else {
     dom.localRealtimeToggleBtn.classList.remove('hidden');
@@ -2778,9 +2677,9 @@ async function drainLookAheadQueue(token) {
 async function startLocalLookAheadPipeline({ cachedDoneIndices = [] } = {}) {
   if (state.mode !== 'local' || !state.localFile || state.importedSubtitleLock) return;
   if (!state.settings.apiKey) {
-    setStatus('error', '檔案已載入・請先設定 Gemini API Key 或點「📥 匯入字幕」');
+    setStatus('error', '檔案已載入・請先設定 Gemini API Key 以產生字幕並存雲端');
     dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = '影音檔已載入！點右上角 ⚙️ 設定 Gemini API Key 即可自動產生字幕，或直接「📥 匯入字幕」';
+    dom.subZh.textContent = '影音檔已載入！點右上角 ⚙️ 設定 Gemini API Key 即可自動產生字幕並存至雲端';
     dom.subOrig.textContent = '';
     dom.apiKeyBanner.classList.remove('hidden');
     return;
@@ -2973,18 +2872,6 @@ async function loadLocalVideoFile(file) {
   state.mediaIdentity = identity;
   state.cacheKey = identity.mediaKey;
 
-  if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
-    const pending = state.pendingImportedSub;
-    state.pendingImportedSub = null;
-    applyImportedOrMatchedSubtitles({
-      cues: pending.cues,
-      source: 'imported',
-      label: pending.label,
-      syncToCloud: isCloudConfigured(state.settings),
-    });
-    return;
-  }
-
   const legacyKey = `local_${file.name}_${file.size}_${state.settings.targetLang}`;
   const matched = await lookupBestCachedSubtitle(identity, legacyKey);
   if (myToken !== state.sessionToken) return;
@@ -3030,9 +2917,9 @@ async function loadLocalVideoFile(file) {
     updateLocalToolbarUI();
     updateSubtitleSourceBadgeUI();
     dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = '影片已載入！可點「✨ 產生完整字幕」或「📥 匯入字幕」';
+    dom.subZh.textContent = '影片已載入！點「✨ 產生完整字幕」即可自動產生並存至雲端';
     dom.subOrig.textContent = '（可在設定中勾選「放入檔案自動產生完整字幕檔」）';
-    setStatus('ready', '影片已就緒（等待產生或匯入字幕）');
+    setStatus('ready', '影片已就緒（等待產生字幕）');
   }
 }
 
@@ -3449,24 +3336,16 @@ function bindEvents() {
   dom.headlessExportBtn?.addEventListener('click', () => exportSrtFile());
 
   // Protected webpage fallback actions
-  dom.fallbackImportSubBtn?.addEventListener('click', () => dom.importSubFileInput?.click());
   dom.fallbackLocalFileBtn?.addEventListener('click', () => dom.localFileInput?.click());
+  dom.fallbackOpenVaultBtn?.addEventListener('click', () => openCloudVaultModal());
 
-  // Local media file & Subtitle import
+  // Local media file
   dom.localFileBtn.addEventListener('click', () => dom.localFileInput.click());
   dom.localChangeFileBtn.addEventListener('click', () => dom.localFileInput.click());
   dom.localFileInput.addEventListener('change', (ev) => {
     const file = ev.target.files?.[0];
     if (file) loadLocalVideoFile(file);
     dom.localFileInput.value = '';
-  });
-
-  dom.importSubTopBtn?.addEventListener('click', () => dom.importSubFileInput?.click());
-  dom.importSubBtn?.addEventListener('click', () => dom.importSubFileInput?.click());
-  dom.importSubFileInput?.addEventListener('change', (ev) => {
-    const file = ev.target.files?.[0];
-    if (file) importSubtitleFromFile(file);
-    dom.importSubFileInput.value = '';
   });
 
   dom.generateFullSubBtn?.addEventListener('click', () => {
@@ -3564,13 +3443,12 @@ function bindEvents() {
     updateLocalToolbarUI();
   });
 
-  // Drag & drop local video/audio OR subtitle (.srt/.vtt/.ass) anywhere on page
+  // Drag & drop local video/audio file anywhere on page
   const isMediaFile = (file) =>
     file &&
     (file.type.startsWith('video/') ||
       file.type.startsWith('audio/') ||
       /\.(mp4|mkv|webm|mov|avi|m4v|mp3|m4a|wav|flac|ogg|aac)$/i.test(file.name || ''));
-  const isSubtitleFile = (file) => file && /\.(srt|vtt|ass|ssa)$/i.test(file.name || '');
 
   document.addEventListener('dragover', (ev) => {
     if (ev.dataTransfer?.types?.includes('Files')) {
@@ -3586,16 +3464,8 @@ function bindEvents() {
   document.addEventListener('drop', (ev) => {
     dom.videoViewport.classList.remove('drag-over');
     const files = Array.from(ev.dataTransfer?.files || []);
-    if (files.length === 0) return;
     const media = files.find(isMediaFile);
-    const sub = files.find(isSubtitleFile);
-    if (media && sub) {
-      ev.preventDefault();
-      loadLocalVideoFile(media).then(() => importSubtitleFromFile(sub));
-    } else if (sub) {
-      ev.preventDefault();
-      importSubtitleFromFile(sub);
-    } else if (media) {
+    if (media) {
       ev.preventDefault();
       loadLocalVideoFile(media);
     }
