@@ -7,7 +7,13 @@
  *  - Automatic graceful fallback if an optional setup field is rejected
  */
 
-import { TARGET_LANGUAGES, formatGlossaryInstruction, isValidModelId, redactSecrets } from './gemini-client.js?v=1.9.1';
+import {
+  TARGET_LANGUAGES,
+  normalizeChineseTargetLang,
+  formatGlossaryInstruction,
+  isValidModelId,
+  redactSecrets,
+} from './gemini-client.js?v=1.9.2';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -15,7 +21,6 @@ const LIVE_WS_ENDPOINT =
 const LIVE_TRANSLATE_LANG_CODES = {
   'zh-TW': 'zh-Hant',
   'zh-CN': 'zh-Hans',
-  en: 'en',
 };
 
 export function isLiveTranslateModel(modelId) {
@@ -23,13 +28,13 @@ export function isLiveTranslateModel(modelId) {
 }
 
 export function buildVideoLiveInstruction(targetLang = 'zh-TW', glossary = '') {
-  const langCfg = TARGET_LANGUAGES[targetLang] || TARGET_LANGUAGES['zh-TW'];
+  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
   const glossaryLine = formatGlossaryInstruction(glossary);
 
   return [
-    `你是超低延遲同步字幕口譯員，只輸出影片語音的簡短同步字幕，絕不聊天、不問候、不回應問題、不加前言。`,
-    `- 聽到日文、英文、韓文、粵語或其他外語時，立刻翻成精簡自然的${langCfg.instruction}（每次短句 6～22 字，邊聽邊出字，絕不累積長段落）。`,
-    `- 若影片本身講中文，直接精簡輸出繁體中文口語字幕。`,
+    `你是超低延遲同步中文字幕口譯員，只輸出影片語音的簡短中文字幕，絕不聊天、不問候、不回應問題、不加前言。`,
+    `- 自動偵測輸入語音的任何語言（日文、英文、韓文、粵語、泰文、法文、德文、西班牙文等所有外語），一律強制翻譯成精簡自然的${langCfg.instruction}（每次短句 6～22 字，邊聽邊出字，絕不累積長段落）。`,
+    `- 絕對禁止直接重複外文原文，也禁止輸出非中文句子！若影片本身講中文，直接精簡輸出繁體中文口語字幕。`,
     `- 不要重複翻譯已經講過的句子。`,
     glossaryLine ? `- ${glossaryLine}` : '',
     `- 若只有背景音樂、特效聲或雜音沒有人聲，完全保持靜默。`,
@@ -135,8 +140,10 @@ export class VideoLiveTranslator {
         let setup;
 
         if (isLiveTranslateModel(this.model)) {
-          // Dedicated low-latency continuous-stream Live Translation setup (gemini-3.5-live-translate-preview)
-          const targetCode = LIVE_TRANSLATE_LANG_CODES[targetLang] || 'zh-Hant';
+          // Dedicated low-latency continuous-stream Live Translation setup (auto-detect ANY language -> Chinese!)
+          const zhLang = normalizeChineseTargetLang(targetLang);
+          const targetCode = LIVE_TRANSLATE_LANG_CODES[zhLang] || 'zh-Hant';
+          const langCfg = TARGET_LANGUAGES[zhLang];
           const glossaryLine = formatGlossaryInstruction(glossary);
           setup = {
             model: modelResource,
@@ -146,15 +153,23 @@ export class VideoLiveTranslator {
               responseModalities: ['AUDIO'],
               translationConfig: {
                 targetLanguageCode: targetCode,
-                echoTargetLanguage: false,
+                echoTargetLanguage: true,
               },
             },
+            systemInstruction: {
+              parts: [
+                {
+                  text: [
+                    `自動偵測輸入語音中的任何語言（日文、英文、韓文、粵語、泰文、法文、德文、西班牙文等所有外語或中文），一律強制翻譯成自然流暢的${langCfg.instruction}。`,
+                    `絕對不可輸出外文原文，務必全數輸出中文字幕。`,
+                    glossaryLine,
+                  ]
+                    .filter(Boolean)
+                    .join(' '),
+                },
+              ],
+            },
           };
-          if (glossaryLine) {
-            setup.systemInstruction = {
-              parts: [{ text: `翻譯成自然精簡的口語字幕。${glossaryLine}` }],
-            };
-          }
         } else {
           setup = {
             model: modelResource,
@@ -335,8 +350,12 @@ export class VideoLiveTranslator {
     if (!sc) return;
 
     let updated = false;
+    let detectedLanguage = '';
     if (sc.inputTranscription && typeof sc.inputTranscription.text === 'string') {
       this.turnInputText += sc.inputTranscription.text;
+      if (sc.inputTranscription.languageCode) {
+        detectedLanguage = String(sc.inputTranscription.languageCode).toLowerCase();
+      }
       updated = true;
     }
     if (sc.outputTranscription && typeof sc.outputTranscription.text === 'string') {
@@ -358,6 +377,7 @@ export class VideoLiveTranslator {
       this.onPartial({
         original: this.turnInputText.trim(),
         translation: this.turnOutputText.trim(),
+        detectedLanguage,
       });
     }
 
@@ -370,8 +390,9 @@ export class VideoLiveTranslator {
       const translation = this.turnOutputText.trim();
       this.turnInputText = '';
       this.turnOutputText = '';
+      // Never dump raw foreign original into translation — pass honestly so app can rescue-translate if needed!
       if ((original || translation) && this.onTurnComplete) {
-        this.onTurnComplete({ original, translation: translation || original });
+        this.onTurnComplete({ original, translation, detectedLanguage });
       }
     };
 

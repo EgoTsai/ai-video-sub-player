@@ -6,21 +6,26 @@ import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?
 import {
   USD_TO_TWD,
   TARGET_LANGUAGES,
+  normalizeChineseTargetLang,
+  needsChineseTranslation,
+  cuesNeedChineseTranslation,
   calculateUsageCostUsd,
   setUsageObserver,
   translateYouTubeSegment,
   translateAudioSegmentWithTimestamps,
   translateLiveAudioUtteranceStream,
+  translateTextToChineseFast,
+  translateCuesBatchToChinese,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=1.9.1';
+} from './gemini-client.js?v=1.9.2';
 import {
   StreamAudioCapture,
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
 } from './audio-capture.js?v=1.9.1';
-import { VideoLiveTranslator } from './live-ws.js?v=1.9.1';
+import { VideoLiveTranslator } from './live-ws.js?v=1.9.2';
 import {
   formatSrtTimestamp,
   parseSubtitleFile,
@@ -582,6 +587,7 @@ function loadSettings() {
     saved = {};
   }
   state.settings = { ...DEFAULT_SETTINGS, ...saved };
+  state.settings.targetLang = normalizeChineseTargetLang(state.settings.targetLang);
 
   // Migrate v1.2 default 120s chunk to v1.3 fast 45s short-chunk default once
   if (!saved.chunkSecMigratedV13) {
@@ -1134,10 +1140,31 @@ async function importSubtitleFromFile(file) {
   if (!file) return;
   try {
     const text = await file.text();
-    const cues = parseSubtitleFile(text, file.name);
+    let cues = parseSubtitleFile(text, file.name);
     if (!cues || cues.length === 0) {
       showToast('⚠️ 無法從這個檔案解析出有效字幕，請確認是標準 .srt / .vtt / .ass 檔', 4500);
       return;
+    }
+
+    // Auto-detect language: if imported subtitle file is foreign (Japanese/English/Korean/etc.),
+    // automatically translate all lines into Chinese while preserving exact timestamps!
+    if (cuesNeedChineseTranslation(cues)) {
+      if (state.settings.apiKey) {
+        setStatus('working', `🌐 偵測到外文字幕檔，自動翻譯成中文中（0/${cues.length} 句）...`);
+        showToast(`🌐 偵測到外文字幕檔（共 ${cues.length} 句），自動翻譯成中文並保留原時間軸...`, 4500);
+        cues = await translateCuesBatchToChinese({
+          apiKey: state.settings.apiKey,
+          model: state.settings.model,
+          cues,
+          targetLang: state.settings.targetLang,
+          glossary: state.settings.glossary,
+          onProgress: (done, total) => {
+            setStatus('working', `🌐 外文字幕檔自動翻譯成中文中（${done}/${total} 句）...`);
+          },
+        });
+      } else {
+        showToast('偵測到外文字幕檔；設定 Gemini API Key 後匯入即自動全轉繁體中文！', 5000);
+      }
     }
 
     const shouldSyncCloud = Boolean(state.cacheKey && isCloudConfigured(state.settings));
@@ -1153,10 +1180,10 @@ async function importSubtitleFromFile(file) {
       dom.stageMeta.classList.remove('hidden');
       dom.toggleTranscriptBtn.classList.remove('hidden');
       dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = `📥 已匯入 ${cues.length} 句字幕！請載入影片檔或貼上網址即可同步播放`;
+      dom.subZh.textContent = `📥 已匯入 ${cues.length} 句中文字幕！請載入影片檔或貼上網址即可同步播放`;
       dom.subOrig.textContent = '匯入字幕後將直接播放此字幕檔，不會啟動 AI 即時生成';
     } else if (shouldSyncCloud) {
-      showToast(`📥 已匯入 ${cues.length} 句字幕並自動存至 Google Drive 綁定此影片！`, 4500);
+      showToast(`📥 已匯入 ${cues.length} 句中文字幕並自動存至 Google Drive 綁定此影片！`, 4500);
     }
   } catch (err) {
     showToast(`匯入字幕失敗：${err.message}`, 4500);
@@ -1200,6 +1227,52 @@ function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
 }
 
 function appendLiveCue({ original, translation, startSec = null, endSec = null, updateDisplay = true }) {
+  const cleanOrig = String(original || '').trim();
+  const cleanTrans = String(translation || '').trim();
+  const sourceForRescue = cleanTrans || cleanOrig;
+  if (!sourceForRescue) return;
+
+  // Never let untranslated foreign text (Japanese/Korean/English) leak onto the main Chinese subtitle line!
+  const needsRescue = !cleanTrans || needsChineseTranslation(cleanTrans);
+  if (needsRescue && state.settings.apiKey) {
+    const myToken = state.sessionToken;
+    const rescueSrc = cleanOrig && needsChineseTranslation(cleanOrig) ? cleanOrig : sourceForRescue;
+    if (updateDisplay && cleanOrig) {
+      dom.subOrig.textContent = cleanOrig;
+      syncFloatingPip();
+    }
+    translateTextToChineseFast({
+      apiKey: state.settings.apiKey,
+      text: rescueSrc,
+      targetLang: state.settings.targetLang,
+      glossary: state.settings.glossary,
+    })
+      .then((zhText) => {
+        if (myToken !== state.sessionToken) return;
+        const finalZh = String(zhText || '').trim();
+        if (!finalZh) return;
+        commitChineseLiveCue({
+          original: cleanOrig || (finalZh !== rescueSrc ? rescueSrc : ''),
+          translation: finalZh,
+          startSec,
+          endSec,
+          updateDisplay,
+        });
+      })
+      .catch(() => {});
+    return;
+  }
+
+  commitChineseLiveCue({
+    original: cleanOrig,
+    translation: cleanTrans || cleanOrig,
+    startSec,
+    endSec,
+    updateDisplay,
+  });
+}
+
+function commitChineseLiveCue({ original, translation, startSec = null, endSec = null, updateDisplay = true }) {
   let start;
   let end;
   if (typeof startSec === 'number' && Number.isFinite(startSec)) {
@@ -1219,9 +1292,10 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null, 
     start: Number(start.toFixed(2)),
     end: Number(end.toFixed(2)),
     original: original || '',
-    translation: translation || original || '',
+    translation: translation || '',
     createdAt: Date.now(),
   };
+  if (!cue.translation) return;
   state.cues.push(cue);
   if (state.mode === 'local') {
     state.cues.sort((a, b) => a.start - b.start);
@@ -2946,9 +3020,10 @@ async function startLocalMediaRealtimePipeline() {
     state.liveClient = client;
 
     client.onUsage = ({ model, usage }) => recordUsage({ model, usage });
-    client.onPartial = ({ original, translation }) => {
+    client.onPartial = ({ original, translation, detectedLanguage }) => {
       if (state.mode !== 'local') return;
-      if (translation) {
+      if (detectedLanguage) updateLangBadge(detectedLanguage);
+      if (translation && !needsChineseTranslation(translation)) {
         dom.subZh.classList.add('interim');
         dom.subZh.textContent = translation;
       }
@@ -2957,8 +3032,9 @@ async function startLocalMediaRealtimePipeline() {
       }
       syncFloatingPip();
     };
-    client.onTurnComplete = ({ original, translation }) => {
+    client.onTurnComplete = ({ original, translation, detectedLanguage }) => {
       if (state.mode !== 'local') return;
+      if (detectedLanguage) updateLangBadge(detectedLanguage);
       if (translation || original) {
         appendLiveCue({ original, translation });
       }
@@ -3314,8 +3390,9 @@ async function startLiveAudioPipeline() {
     state.liveClient = client;
 
     client.onUsage = ({ model, usage }) => recordUsage({ model, usage });
-    client.onPartial = ({ original, translation }) => {
-      if (translation) {
+    client.onPartial = ({ original, translation, detectedLanguage }) => {
+      if (detectedLanguage) updateLangBadge(detectedLanguage);
+      if (translation && !needsChineseTranslation(translation)) {
         dom.subZh.classList.add('interim');
         dom.subZh.textContent = translation;
       }
@@ -3325,7 +3402,8 @@ async function startLiveAudioPipeline() {
       syncFloatingPip();
       scheduleLiveSubtitleFade();
     };
-    client.onTurnComplete = ({ original, translation }) => {
+    client.onTurnComplete = ({ original, translation, detectedLanguage }) => {
+      if (detectedLanguage) updateLangBadge(detectedLanguage);
       if (translation || original) {
         appendLiveCue({ original, translation });
       }
@@ -3448,7 +3526,7 @@ async function drainVadQueue() {
         if (seq < state.liveLatestDisplayedSeq) return;
         state.liveLatestDisplayedSeq = seq;
         if (detectedLanguage) updateLangBadge(detectedLanguage);
-        if (translation) {
+        if (translation && !needsChineseTranslation(translation)) {
           dom.subZh.classList.add('interim');
           dom.subZh.textContent = translation;
         }
@@ -3702,7 +3780,7 @@ function saveSettingsFromModal() {
 
   state.settings.apiKey = dom.apiKeyInput.value.trim();
   state.settings.model = dom.settingsModelSelect.value;
-  state.settings.targetLang = dom.settingsTargetLang.value;
+  state.settings.targetLang = normalizeChineseTargetLang(dom.settingsTargetLang.value);
   state.settings.chunkSec = Number(dom.settingsChunkSec.value) || 45;
   state.settings.prefetchMode = dom.settingsPrefetchMode.value;
   state.settings.glossary = dom.settingsGlossary.value.trim();

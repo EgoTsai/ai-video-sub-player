@@ -35,17 +35,52 @@ export function getFastThinkingLevel(modelId) {
 export const TARGET_LANGUAGES = {
   'zh-TW': {
     label: '繁體中文（台灣）',
-    instruction: '自然流暢的繁體中文（台灣日常慣用語，例如「影片」「軟體」「計程車」，不用簡體字）',
+    instruction: '自然流暢的繁體中文（台灣日常慣用語，例如「影片」「軟體」「計程車」，絕不使用簡體字，也絕不直接輸出外文原文）',
   },
   'zh-CN': {
     label: '简体中文',
-    instruction: '自然流畅的简体中文',
-  },
-  en: {
-    label: 'English',
-    instruction: 'natural, idiomatic English subtitles',
+    instruction: '自然流畅的简体中文（绝不直接输出外文原文）',
   },
 };
+
+export function normalizeChineseTargetLang(targetLang) {
+  return targetLang === 'zh-CN' ? 'zh-CN' : 'zh-TW';
+}
+
+/**
+ * Returns true if a string looks like untranslated foreign text (Japanese kana,
+ * Korean hangul, Thai/Cyrillic/Arabic, or Latin sentences without Chinese characters).
+ */
+export function needsChineseTranslation(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  // Contains Japanese Hiragana/Katakana, Korean Hangul, Cyrillic, Thai, Arabic, Greek, Devanagari
+  if (/[\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0e00-\u0e7f\u0600-\u06ff\u0370-\u03ff\u0900-\u097f]/.test(s)) {
+    return true;
+  }
+  const hasCjk = /[\u4e00-\u9fff]/.test(s);
+  if (!hasCjk) {
+    const latinWords = s.match(/[a-zA-Z]{2,}/g) || [];
+    if (latinWords.length >= 2 || (latinWords.length === 1 && latinWords[0].length >= 5)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function cuesNeedChineseTranslation(cues) {
+  if (!Array.isArray(cues) || cues.length === 0) return false;
+  const sample = cues.slice(0, Math.min(cues.length, 30));
+  let nonEmpty = 0;
+  let foreignCount = 0;
+  for (const c of sample) {
+    const t = String(c?.translation || c?.original || '').trim();
+    if (!t) continue;
+    nonEmpty++;
+    if (needsChineseTranslation(t)) foreignCount++;
+  }
+  return nonEmpty > 0 && foreignCount / nonEmpty >= 0.35;
+}
 
 export function getModelPricing(modelId, now = new Date()) {
   const id = String(modelId || 'gemini-3.5-flash-lite').trim();
@@ -378,7 +413,7 @@ export function normalizeSegmentCues(rawCues, chunkStart, chunkEnd, audioDuratio
 }
 
 function buildSubtitlePrompt({ durationSec, targetLang = 'zh-TW', glossary = '', previousContext = '' }) {
-  const langCfg = TARGET_LANGUAGES[targetLang] || TARGET_LANGUAGES['zh-TW'];
+  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
   const glossaryLine = formatGlossaryInstruction(glossary);
   const ctxLine = previousContext
     ? `前一段最後台詞參考（保持人名與語氣一致，勿重複輸出前段內容）：「${previousContext.slice(-160)}」`
@@ -386,10 +421,10 @@ function buildSubtitlePrompt({ durationSec, targetLang = 'zh-TW', glossary = '',
   const durStr = Number(durationSec).toFixed(1);
 
   return [
-    `你是專業影視雙語字幕翻譯師。這段音訊總長度精確為 ${durStr} 秒，請仔細聆聽並將所有對白與旁白切分成自然好讀的字幕條目。`,
+    `你是專業影視雙語字幕翻譯師。這段音訊總長度精確為 ${durStr} 秒，請自動偵測音訊中的任何語言並將所有對白與旁白切分成自然好讀的中文字幕條目。`,
     `規則：`,
     `1. start 與 end 必須以「本音訊開頭為 0.0 秒」起算（範圍 0.0 到 ${durStr} 秒），請嚴格貼合實際人聲開始與結束的秒數（誤差務必小於 0.5 秒，不要提前也不要延後）；單句約 1.2～4.5 秒、每句譯文不超過 26 個中文字。`,
-    `2. 無論說話語言是日文、英文、韓文、粵語或其他外語，translation 欄位一律翻譯成${langCfg.instruction}；若原本就是中文，translation 直接輸出整理後的繁體中文。`,
+    `2. 無論說話語言是日文、英文、韓文、粵語、泰文、法文、德文、西班牙文或任何其他語言，translation 欄位一律強制翻譯成${langCfg.instruction}！絕對禁止在 translation 欄位直接輸出日文假名、韓文或未翻譯的英文句子；若原本就是中文，translation 直接輸出整理後的繁體中文。`,
     `3. original 欄位保留該句原語逐字稿（日文用漢字假名、英文保留原文、韓文保留韓文）。`,
     `4. 忽略純背景音樂與無意義雜音；若完全沒有人聲對話，回傳空陣列 cues: []。`,
     glossaryLine,
@@ -770,15 +805,15 @@ export async function translateLiveAudioUtteranceStream({
   signal,
 }) {
   if (!apiKey || !apiKey.trim()) throw new Error('請先設定 Gemini API Key');
-  const langCfg = TARGET_LANGUAGES[targetLang] || TARGET_LANGUAGES['zh-TW'];
+  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
   const glossaryLine = formatGlossaryInstruction(glossary);
   const ctxLine = previousContext ? `前一句語境：「${previousContext.slice(-80)}」` : '';
 
   const prompt = [
-    `你是影片即時同步字幕口譯員。聆聽這段簡短語音並極速輸出：`,
+    `你是影片即時同步中文字幕口譯員。請自動偵測這段語音的任何語言（日文、英文、韓文、粵語、泰文、法文、德文等所有語言），一律強制翻譯成中文並極速輸出：`,
     `- 若只有配樂、音效或雜音沒有人聲，只輸出單字：SILENCE`,
     `- 若有人聲說話，請嚴格照以下三行格式直接輸出（不要任何說明、引號或標記）：`,
-    `ZH: 精簡自然的${langCfg.instruction}（優先輸出這一行）`,
+    `ZH: 精簡自然的${langCfg.instruction}（絕對不可在此行輸出日文、韓文或未翻譯的英文！）`,
     `ORIG: 原語逐字稿`,
     `LANG: 語言代碼（如 ja / en / ko / zh）`,
     glossaryLine,
@@ -944,14 +979,14 @@ export async function translateLiveAudioUtterance({
   signal,
 }) {
   if (!apiKey || !apiKey.trim()) throw new Error('請先設定 Gemini API Key');
-  const langCfg = TARGET_LANGUAGES[targetLang] || TARGET_LANGUAGES['zh-TW'];
+  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
   const glossaryLine = formatGlossaryInstruction(glossary);
   const ctxLine = previousContext ? `前一句上下文參考：「${previousContext.slice(-100)}」` : '';
 
   const prompt = [
-    `你是影片即時同步字幕翻譯員。請聆聽這段簡短影片語音片段：`,
+    `你是影片即時同步中文字幕翻譯員。請自動偵測這段影片語音的任何語言：`,
     `- 若只有背景音樂、音效或雜音，設 has_speech=false 並留空字串。`,
-    `- 若有人聲說話（日文／英文／韓文／其他外語或中文），設 has_speech=true，original 寫原語內容，translation 翻成精簡自然的${langCfg.instruction}（像電影字幕，不要加前言或解釋）。`,
+    `- 若有人聲說話（無論日文、英文、韓文、粵語或任何外語／中文），設 has_speech=true，original 寫原語內容，translation 一律強制翻成精簡自然的${langCfg.instruction}（絕不可在 translation 直接輸出外文原文）。`,
     glossaryLine,
     ctxLine,
   ]
@@ -1007,7 +1042,112 @@ export async function translateLiveAudioUtterance({
 }
 
 // ============================================================================
-// 4. API Key Connectivity Test
+// 4. Fast Text-to-Chinese Rescue & Imported Foreign SRT Auto-Translator
+// ============================================================================
+
+export async function translateTextToChineseFast({
+  apiKey,
+  text,
+  targetLang = 'zh-TW',
+  glossary = '',
+  signal,
+}) {
+  const clean = String(text || '').trim();
+  if (!clean || !apiKey || !apiKey.trim()) return clean;
+  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
+  const glossaryLine = formatGlossaryInstruction(glossary);
+  const prompt = [
+    `自動偵測以下字幕的語言，一律直接翻譯成精簡自然的${langCfg.instruction}。`,
+    `只輸出翻譯後的中文字幕本身，不要加引號、編號或任何說明。`,
+    glossaryLine,
+    `原文：${clean}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const data = await postInteractions({
+      apiKey,
+      body: {
+        model: 'gemini-3.5-flash-lite',
+        store: false,
+        input: prompt,
+        generation_config: { max_output_tokens: 120, thinking_level: 'minimal' },
+      },
+      signal,
+    });
+    reportUsage('gemini-3.5-flash-lite', data.usage);
+    const out = extractInteractionsText(data).replace(/^["「『]+|["」』]+$/g, '').trim();
+    return out || clean;
+  } catch {
+    return clean;
+  }
+}
+
+export async function translateCuesBatchToChinese({
+  apiKey,
+  model = 'gemini-3.5-flash-lite',
+  cues = [],
+  targetLang = 'zh-TW',
+  glossary = '',
+  onProgress = null,
+}) {
+  if (!apiKey || !apiKey.trim() || !Array.isArray(cues) || cues.length === 0) return cues;
+  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
+  const glossaryLine = formatGlossaryInstruction(glossary);
+  const useModel = isValidModelId(model) ? model : 'gemini-3.5-flash-lite';
+  const batchSize = 35;
+  const out = cues.map((c) => ({ ...c }));
+
+  for (let offset = 0; offset < out.length; offset += batchSize) {
+    const slice = out.slice(offset, offset + batchSize);
+    const lines = slice.map((c, idx) => `${idx + 1}|${String(c.original || c.translation || '').replace(/\s+/g, ' ').trim()}`);
+    const prompt = [
+      `你是專業影視字幕翻譯師。請自動偵測以下每行字幕的語言，一律翻譯成自然流暢的${langCfg.instruction}。`,
+      `規則：嚴格保留行數與「編號|中文譯文」格式（例如 1|你好嗎），不可合併或漏行，不可加任何前言或說明。`,
+      glossaryLine,
+      lines.join('\n'),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const data = await postInteractions({
+        apiKey,
+        body: {
+          model: useModel,
+          store: false,
+          input: prompt,
+          generation_config: { thinking_level: getFastThinkingLevel(useModel) },
+        },
+      });
+      reportUsage(useModel, data.usage);
+      const raw = extractInteractionsText(data);
+      const translatedMap = new Map();
+      for (const ln of raw.split('\n')) {
+        const m = ln.trim().match(/^(\d+)\s*[|｜:：]\s*(.+)$/);
+        if (m) translatedMap.set(Number(m[1]) - 1, m[2].trim());
+      }
+      for (let i = 0; i < slice.length; i++) {
+        const origText = String(slice[i].original || slice[i].translation || '').trim();
+        const zh = translatedMap.get(i);
+        if (zh) {
+          out[offset + i].original = origText;
+          out[offset + i].translation = zh;
+        }
+      }
+    } catch {
+      // keep original batch on transient error and proceed
+    }
+    if (onProgress) {
+      onProgress(Math.min(out.length, offset + batchSize), out.length);
+    }
+  }
+  return out;
+}
+
+// ============================================================================
+// 5. API Key Connectivity Test
 // ============================================================================
 
 export async function testGeminiApiKey(apiKey, model = 'gemini-3.5-flash-lite') {
