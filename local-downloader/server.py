@@ -1,15 +1,18 @@
 """
-local-downloader/server.py — 影譯字幕 本機直連下載與高速播放伺服器 (v1.6)
+local-downloader/server.py — 影譯字幕 本機直連下載、邊播邊錄與高速播放伺服器 (v1.7)
 
 Runs strictly on http://127.0.0.1:8788 (local loopback only, exclusive socket lock):
  - Serves the FULL 影譯字幕 Web App directly at http://127.0.0.1:8788/ (zero CORS/PNA friction!)
  - Also allows https://egotsai.github.io to connect cleanly via CORS + Private Network Access
  - Downloads videos from YouTube & 1,000+ websites via yt-dlp + bundled ffmpeg into
    ~/Downloads/影譯字幕下載/ as H.264/AAC MP4
+ - Streams live Chrome tab recordings chunk-by-chunk straight to disk (0 MB browser RAM buildup
+   even for 3-hour videos!), remuxes to fast-start H.264/AAC MP4 in ~1-2 seconds, and saves
+   synchronized .srt subtitles right alongside the MP4
  - Computes the exact same 3-point SHA-256 content fingerprint as subtitle-io.js so downloaded
-   videos auto-match Google Drive Cloud Subtitles identically across devices
- - Supports HTTP Range streaming (GET/HEAD /api/file/<id>) so even 4GB+ downloaded MP4s play
-   and extract audio for full .srt generation with ZERO RAM spike and ZERO manual drag-and-drop!
+   or recorded videos auto-match Google Drive Cloud Subtitles identically across devices
+ - Supports HTTP Range streaming (GET/HEAD /api/file/<id>) so even 4GB+ MP4s play and extract
+   audio for full .srt generation with ZERO RAM spike and ZERO manual drag-and-drop!
 """
 
 from __future__ import annotations
@@ -66,6 +69,189 @@ QUALITY_FORMATS = {
 
 JOBS_LOCK = threading.Lock()
 JOBS: dict[str, dict[str, Any]] = {}
+
+RECORDINGS_LOCK = threading.Lock()
+RECORDINGS: dict[str, dict[str, Any]] = {}
+
+
+def sanitize_filename(name: str, default: str = "錄製影片") -> str:
+    clean = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip())
+    clean = re.sub(r"\s+", " ", clean).strip(" .")
+    if not clean:
+        clean = default
+    return clean[:90]
+
+
+def make_unique_output_path(base_stem: str, ext: str = ".mp4") -> Path:
+    stem = sanitize_filename(base_stem)
+    candidate = DOWNLOAD_DIR / f"{stem}{ext}"
+    idx = 2
+    while candidate.exists():
+        candidate = DOWNLOAD_DIR / f"{stem}_{idx}{ext}"
+        idx += 1
+    return candidate
+
+
+def finalize_recording_to_mp4(
+    temp_path: Path,
+    out_path: Path,
+    src_ext: str,
+    mime_type: str = "",
+    crop: dict[str, Any] | None = None,
+) -> Path:
+    """Remux (or crop-encode) streamed MediaRecorder file into a standard fast-start MP4."""
+    if not FFMPEG_EXE or not os.path.isfile(FFMPEG_EXE):
+        fallback_out = out_path.with_suffix(f".{src_ext or 'webm'}")
+        temp_path.replace(fallback_out)
+        return fallback_out
+
+    needs_crop = False
+    vf_crop = ""
+    if isinstance(crop, dict):
+        try:
+            cx = max(0.0, min(0.95, float(crop.get("x", 0))))
+            cy = max(0.0, min(0.95, float(crop.get("y", 0))))
+            cw = max(0.08, min(1.0 - cx, float(crop.get("w", 1))))
+            ch = max(0.08, min(1.0 - cy, float(crop.get("h", 1))))
+            if cw < 0.985 or ch < 0.985:
+                needs_crop = True
+                vf_crop = (
+                    f"crop=trunc(iw*{cw:.5f}/2)*2:trunc(ih*{ch:.5f}/2)*2:"
+                    f"trunc(iw*{cx:.5f}/2)*2:trunc(ih*{cy:.5f}/2)*2"
+                )
+        except Exception:
+            needs_crop = False
+
+    mime_lower = (mime_type or "").lower()
+    is_mp4_src = src_ext == "mp4" or "mp4" in mime_lower
+    is_h264_webm = (src_ext == "webm") and ("h264" in mime_lower or "avc1" in mime_lower)
+
+    attempts: list[list[str]] = []
+    if not needs_crop:
+        if is_mp4_src:
+            # Lossless 1-second remux: fMP4 -> standard moov-at-front faststart MP4!
+            attempts.append(
+                [FFMPEG_EXE, "-y", "-i", str(temp_path), "-c", "copy", "-movflags", "+faststart", str(out_path)]
+            )
+        if is_h264_webm or is_mp4_src:
+            attempts.append(
+                [
+                    FFMPEG_EXE,
+                    "-y",
+                    "-i",
+                    str(temp_path),
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            )
+        attempts.append(
+            [
+                FFMPEG_EXE,
+                "-y",
+                "-i",
+                str(temp_path),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+        )
+    else:
+        # Cropped to main video region: try hardware NVENC first, fall back cleanly to libx264
+        audio_args = ["-c:a", "copy"] if is_mp4_src else ["-c:a", "aac", "-b:a", "128k"]
+        attempts.append(
+            [
+                FFMPEG_EXE,
+                "-y",
+                "-i",
+                str(temp_path),
+                "-vf",
+                vf_crop,
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-cq",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                *audio_args,
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+        )
+        attempts.append(
+            [
+                FFMPEG_EXE,
+                "-y",
+                "-i",
+                str(temp_path),
+                "-vf",
+                vf_crop,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+        )
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for cmd in attempts:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=900,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 1024:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return out_path
+        except Exception:
+            pass
+        try:
+            out_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # Never lose the user's recording even if ffmpeg couldn't remux
+    fallback_out = out_path.with_suffix(f".{src_ext or 'webm'}")
+    temp_path.replace(fallback_out)
+    return fallback_out
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
@@ -211,13 +397,13 @@ def friendly_download_error(raw_err: str) -> str:
     low = clean.lower()
     if "403" in low or "cloudflare" in low or "captcha" in low or "just a moment" in low:
         return (
-            "此網站有防爬蟲／Cloudflare 驗證限制，無法直接由網址下載。"
-            "建議在原網頁點書籤「🎯 抓主影片並翻譯」自動抓出真實 .m3u8 串流網址再下載，或使用「🖥️ 擷取分頁即時翻」。"
+            "此網站有防爬蟲／Cloudflare 驗證限制，無法直接由網址抓取。"
+            "請直接點下方「⏺ 改用分頁邊播邊錄（即時翻＋存 MP4）」，邊看影片即時中文字幕、同時自動錄成標準 MP4＋字幕檔！"
         )
     if "unsupported url" in low:
         return (
             "yt-dlp 尚未直接支援此網頁結構。"
-            "建議在該影片網頁按一下書籤列的「🎯 抓主影片並翻譯」抓出 .m3u8／.mp4 串流網址即可直接下載！"
+            "可直接點下方「⏺ 改用分頁邊播邊錄（即時翻＋存 MP4）」，或在原網頁點「🎯 抓主影片並翻譯」書籤！"
         )
     return clean[:320]
 
@@ -397,7 +583,11 @@ def scan_existing_downloads() -> list[dict[str, Any]]:
     if not DOWNLOAD_DIR.exists():
         return items
     files = sorted(
-        (f for f in DOWNLOAD_DIR.iterdir() if f.is_file() and f.suffix.lower() in media_exts),
+        (
+            f
+            for f in DOWNLOAD_DIR.iterdir()
+            if f.is_file() and not f.name.startswith(".rec_") and f.suffix.lower() in media_exts
+        ),
         key=lambda f: f.stat().st_mtime,
         reverse=True,
     )
@@ -437,7 +627,9 @@ class DownloaderHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        if args and isinstance(args[0], str) and ("/api/jobs" in args[0] or "/api/job/" in args[0]):
+        if args and isinstance(args[0], str) and (
+            "/api/jobs" in args[0] or "/api/job/" in args[0] or "/api/record/chunk/" in args[0]
+        ):
             return
         try:
             super().log_message(fmt, *args)
@@ -468,7 +660,7 @@ class DownloaderHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > 256 * 1024:
+        if length <= 0 or length > 4 * 1024 * 1024:
             return {}
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {}
@@ -603,7 +795,8 @@ class DownloaderHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "ai-video-sub-local-downloader",
-                    "version": "1.6.0",
+                    "version": "1.7.0",
+                    "supportsRecording": True,
                     "ytDlpVersion": getattr(yt_dlp.version, "__version__", "unknown"),
                     "hasFfmpeg": bool(FFMPEG_EXE and os.path.isfile(FFMPEG_EXE)),
                     "downloadDir": str(DOWNLOAD_DIR),
@@ -653,10 +846,158 @@ class DownloaderHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        # Stream raw binary recording chunks straight to disk (0 MB browser RAM buildup!)
+        if path.startswith("/api/record/chunk/"):
+            rec_id = urllib.parse.unquote(path[len("/api/record/chunk/") :]).strip()
+            with RECORDINGS_LOCK:
+                rec = RECORDINGS.get(rec_id)
+            if not rec:
+                self._send_json(404, {"ok": False, "error": "找不到錄製階段"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or length > 64 * 1024 * 1024:
+                self._send_json(413, {"ok": False, "error": "單段錄製區塊過大"})
+                return
+            temp_path: Path = rec["tempPath"]
+            written = 0
+            try:
+                with rec["lock"]:
+                    with temp_path.open("ab") as fh:
+                        rem = length
+                        while rem > 0:
+                            buf = self.rfile.read(min(256 * 1024, rem))
+                            if not buf:
+                                break
+                            fh.write(buf)
+                            written += len(buf)
+                            rem -= len(buf)
+                    rec["bytesWritten"] += written
+                    total_written = rec["bytesWritten"]
+                self._send_json(200, {"ok": True, "bytesWritten": total_written})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"寫入錄製檔失敗：{exc}"})
+            return
+
         try:
             body = self._read_json_body()
         except Exception:
             self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+            return
+
+        if path == "/api/record/start":
+            raw_title = str(body.get("title") or "").strip()
+            ts_tag = time.strftime("%Y%m%d_%H%M%S")
+            title = sanitize_filename(raw_title or f"錄影_{ts_tag}")
+            mime_type = str(body.get("mimeType") or "video/mp4")
+            src_ext = "mp4" if "mp4" in mime_type.lower() or str(body.get("ext") or "").lower() == "mp4" else "webm"
+            rec_id = uuid.uuid4().hex[:12]
+            temp_path = DOWNLOAD_DIR / f".rec_{rec_id}.{src_ext}"
+            temp_path.write_bytes(b"")
+            rec = {
+                "id": rec_id,
+                "title": title,
+                "mimeType": mime_type,
+                "srcExt": src_ext,
+                "tempPath": temp_path,
+                "bytesWritten": 0,
+                "createdAt": int(time.time() * 1000),
+                "lock": threading.Lock(),
+            }
+            with RECORDINGS_LOCK:
+                RECORDINGS[rec_id] = rec
+            safe_print(f"[rec:start] {rec_id} ({mime_type}) -> {title}")
+            self._send_json(200, {"ok": True, "id": rec_id, "title": title, "downloadDir": str(DOWNLOAD_DIR)})
+            return
+
+        if path.startswith("/api/record/finish/"):
+            rec_id = urllib.parse.unquote(path[len("/api/record/finish/") :]).strip()
+            with RECORDINGS_LOCK:
+                rec = RECORDINGS.pop(rec_id, None)
+            if not rec:
+                self._send_json(404, {"ok": False, "error": "找不到錄製階段"})
+                return
+            temp_path = rec["tempPath"]
+            with rec["lock"]:
+                bytes_written = rec["bytesWritten"]
+            if not temp_path.is_file() or bytes_written < 1024:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self._send_json(400, {"ok": False, "error": "錄製內容過短或為空"})
+                return
+
+            final_title = sanitize_filename(str(body.get("title") or rec["title"]))
+            crop = body.get("crop")
+            srt_content = str(body.get("srtContent") or "").strip()
+            out_path = make_unique_output_path(final_title, ".mp4")
+            safe_print(f"[rec:finish] {rec_id} ({bytes_written} bytes, crop={bool(crop)}) -> {out_path.name}")
+            try:
+                saved_path = finalize_recording_to_mp4(
+                    temp_path=temp_path,
+                    out_path=out_path,
+                    src_ext=rec["srcExt"],
+                    mime_type=rec["mimeType"],
+                    crop=crop if isinstance(crop, dict) else None,
+                )
+                fp_hex = compute_file_fingerprint(saved_path)
+                srt_saved = False
+                srt_name = ""
+                if srt_content:
+                    srt_path = saved_path.with_suffix(".srt")
+                    srt_path.write_text("\ufeff" + srt_content, encoding="utf-8")
+                    srt_saved = True
+                    srt_name = srt_path.name
+
+                job_id = "rec_" + rec_id
+                now_ms = int(time.time() * 1000)
+                job = {
+                    "id": job_id,
+                    "url": "",
+                    "quality": "rec",
+                    "status": "done",
+                    "title": saved_path.stem,
+                    "percent": 100.0,
+                    "speed": "",
+                    "eta": "",
+                    "downloadedBytes": saved_path.stat().st_size,
+                    "totalBytes": saved_path.stat().st_size,
+                    "filePath": str(saved_path.resolve()),
+                    "fileName": saved_path.name,
+                    "fileSize": saved_path.stat().st_size,
+                    "fingerprint": fp_hex,
+                    "duration": 0,
+                    "error": "",
+                    "createdAt": rec["createdAt"],
+                    "finishedAt": now_ms,
+                    "_cancel": threading.Event(),
+                }
+                with JOBS_LOCK:
+                    JOBS[job_id] = job
+                safe_print(f"[rec:done] {saved_path.name} ({saved_path.stat().st_size} bytes, fp={fp_hex})")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "job": public_job_view(job),
+                        "srtSaved": srt_saved,
+                        "srtFileName": srt_name,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"封裝 MP4 失敗：{exc}"})
+            return
+
+        if path.startswith("/api/record/abort/"):
+            rec_id = urllib.parse.unquote(path[len("/api/record/abort/") :]).strip()
+            with RECORDINGS_LOCK:
+                rec = RECORDINGS.pop(rec_id, None)
+            if rec:
+                try:
+                    rec["tempPath"].unlink(missing_ok=True)
+                except Exception:
+                    pass
+            self._send_json(200, {"ok": True})
             return
 
         if path == "/api/probe":
@@ -781,7 +1122,7 @@ def main() -> None:
         sys.exit(1)
 
     safe_print("=" * 64)
-    safe_print("  影譯字幕 本機直連下載與播放器 v1.6 已啟動！")
+    safe_print("  影譯字幕 本機直連下載、邊播邊錄與播放器 v1.7 已啟動！")
     safe_print(f"  請在瀏覽器開啟 : http://{HOST}:{PORT}/")
     safe_print(f"  影片下載位置   : {DOWNLOAD_DIR}")
     safe_print(f"  yt-dlp 版本    : {getattr(yt_dlp.version, '__version__', 'ok')}")

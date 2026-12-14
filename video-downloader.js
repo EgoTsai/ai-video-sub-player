@@ -66,6 +66,8 @@ export async function checkLocalDownloaderHealth(timeoutMs = 1800) {
     const data = await resp.json();
     return {
       online: Boolean(data?.ok),
+      version: data?.version || '',
+      supportsRecording: Boolean(data?.supportsRecording),
       ytDlpVersion: data?.ytDlpVersion || '',
       hasFfmpeg: Boolean(data?.hasFfmpeg),
       downloadDir: data?.downloadDir || '',

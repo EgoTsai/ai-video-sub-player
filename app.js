@@ -56,7 +56,8 @@ import {
   getLocalDownloadFileUrl,
   buildYtDlpCliCommand,
   downloadDirectUrlInBrowser,
-} from './video-downloader.js?v=1.6.0';
+} from './video-downloader.js?v=1.7.0';
+import { TabStreamRecorder } from './tab-recorder.js?v=1.7.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -199,6 +200,13 @@ const state = {
   activeCrop: null,
   cropMode: false,
 
+  // Live Tab Recording (Streaming MP4 + synchronized SRT)
+  tabRecorder: null,
+  recStartMs: 0,
+  recCues: [],
+  recFinalizing: false,
+  lastSavedRecordingJob: null,
+
   // Sync timer
   syncTimer: null,
 };
@@ -253,6 +261,8 @@ const dom = {
   cropToggleBtn: $('cropToggleBtn'),
   resetCropBtn: $('resetCropBtn'),
   stopCaptureBtn: $('stopCaptureBtn'),
+  captureRecordBtn: $('captureRecordBtn'),
+  captureRecordStatus: $('captureRecordStatus'),
 
   localMediaToolbar: $('localMediaToolbar'),
   localLiveDot: $('localLiveDot'),
@@ -283,12 +293,14 @@ const dom = {
   stageDlTitle: $('stageDlTitle'),
   stageDlMeta: $('stageDlMeta'),
   stageDlFill: $('stageDlFill'),
+  stageDlFallbackRecBtn: $('stageDlFallbackRecBtn'),
   stageDlOpenQueueBtn: $('stageDlOpenQueueBtn'),
   stageDlCancelBtn: $('stageDlCancelBtn'),
   webpageFallback: $('webpageFallback'),
   webpageFallbackDesc: $('webpageFallbackDesc'),
   openOriginalPageLink: $('openOriginalPageLink'),
   fallbackDownloadBtn: $('fallbackDownloadBtn'),
+  fallbackRecordTabBtn: $('fallbackRecordTabBtn'),
   fallbackCaptureBtn: $('fallbackCaptureBtn'),
 
   subtitleDock: $('subtitleDock'),
@@ -1083,6 +1095,19 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
     createdAt: Date.now(),
   };
   state.cues.push(cue);
+  // Mirror translated live cue with exact timestamp relative to active MP4 recording start!
+  if (state.mode === 'capture' && state.tabRecorder?.active && state.recStartMs > 0) {
+    const recNowSec = Math.max(0, (Date.now() - state.recStartMs) / 1000);
+    const prevRec = state.recCues[state.recCues.length - 1];
+    const recStart = Math.max(prevRec ? prevRec.end + 0.05 : 0, recNowSec - 3.2);
+    const recEnd = Math.max(recStart + 2.2, recNowSec + 0.4);
+    state.recCues.push({
+      start: Number(recStart.toFixed(2)),
+      end: Number(recEnd.toFixed(2)),
+      original: cue.original,
+      translation: cue.translation,
+    });
+  }
   if (state.mode === 'local') {
     state.cues.sort((a, b) => a.start - b.start);
   }
@@ -2139,6 +2164,18 @@ async function mountDirectOrHlsVideo(parsed) {
         await loadScriptOnce('https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js');
         if (window.Hls && window.Hls.isSupported()) {
           const hls = new window.Hls();
+          let handedOff = false;
+          hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+            if (data?.fatal && !handedOff && myToken === state.sessionToken) {
+              handedOff = true;
+              if (state.dlHelperOnline || isRunningOnLocalServer()) {
+                showToast('此 .m3u8 串流受跨網域限制，自動改用本機下載助手下載成 MP4...', 4500);
+                downloadAndAutoPlayUrl(parsed.url);
+              } else {
+                showToast('此 .m3u8 串流受瀏覽器跨網域限制，建議點「⬇️ 下載並觀看」或「🖥️ 分頁即時翻／邊播邊錄」', 5500);
+              }
+            }
+          });
           hls.loadSource(parsed.url);
           hls.attachMedia(dom.nativeVideo);
           state.hlsInstance = hls;
@@ -2987,9 +3024,20 @@ function loadScriptOnce(src) {
 // Chrome Tab Capture + Live Translation + Interactive Main-Video Crop Lock
 // ============================================================================
 
-async function startTabCapture() {
-  if (!state.settings.apiKey) {
-    showToast('請先設定 Gemini API Key 再啟動即時翻譯');
+function deriveTitleFromUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    const segs = u.pathname.split('/').filter(Boolean);
+    const last = decodeURIComponent(segs[segs.length - 1] || u.hostname || '');
+    return last.replace(/\.(html?|php|aspx)$/i, '').slice(0, 70);
+  } catch {
+    return '';
+  }
+}
+
+async function startTabCapture({ autoRecord = false, preferredTitle = '' } = {}) {
+  if (!state.settings.apiKey && !autoRecord) {
+    showToast('請先設定 Gemini API Key 再啟動即時翻譯（或直接點邊播邊錄 MP4）');
     openSettingsModal();
     return;
   }
@@ -3035,9 +3083,10 @@ async function startTabCapture() {
   dom.toggleTranscriptBtn.classList.remove('hidden');
   dom.captureToolbar.classList.remove('hidden');
   dom.captureStage.classList.remove('hidden');
-  dom.platformBadge.textContent = 'Chrome 分頁即時翻';
+  dom.platformBadge.textContent = autoRecord ? '分頁邊播邊錄' : 'Chrome 分頁即時翻';
   const trackLabel = stream.getVideoTracks()[0]?.label || '正在擷取的 Chrome 分頁';
-  dom.videoTitle.textContent = trackLabel;
+  const cleanTitle = String(preferredTitle || '').trim() || trackLabel;
+  dom.videoTitle.textContent = cleanTitle;
 
   dom.captureVideo.srcObject = stream;
   dom.captureVideo.muted = true; // Avoid double echo since original Chrome tab is playing audio!
@@ -3051,16 +3100,187 @@ async function startTabCapture() {
     clearVideoCrop();
   }
 
-  // Listen for user clicking Chrome's built-in "Stop sharing" button
-  stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+  // Listen for user clicking Chrome's built-in "Stop sharing" button -> save active recording first!
+  stream.getVideoTracks()[0]?.addEventListener('ended', async () => {
     if (state.mode === 'capture') {
+      if (state.tabRecorder?.active) {
+        await stopTabRecordingAndSave();
+      }
       stopTabCaptureInternal();
       setStatus('idle', '分頁擷取已結束');
-      showToast('已停止分頁擷取');
     }
   });
 
-  await startLiveAudioPipeline();
+  if (state.settings.apiKey) {
+    await startLiveAudioPipeline();
+  } else {
+    dom.subZh.classList.remove('interim');
+    dom.subZh.textContent = '🔴 正在邊播邊錄分頁畫面與聲音！（尚未設定 Gemini API Key，如需同步即時翻譯請點右上角 ⚙️）';
+    dom.subOrig.textContent = '提示：錄完後隨時設定金鑰即可對錄好的 MP4 自動產生完整字幕';
+    dom.apiKeyBanner.classList.remove('hidden');
+  }
+
+  updateCaptureRecordUI();
+  if (autoRecord) {
+    await startTabRecording();
+  }
+}
+
+function updateCaptureRecordUI({ elapsedSec = 0, bytesWritten = 0 } = {}) {
+  if (!dom.captureRecordBtn || !dom.captureRecordStatus) return;
+  const isRec = Boolean(state.tabRecorder && state.tabRecorder.active);
+  const isFin = Boolean(state.recFinalizing);
+
+  if (isFin) {
+    dom.captureRecordBtn.disabled = true;
+    dom.captureRecordBtn.classList.add('recording');
+    dom.captureRecordBtn.textContent = '🎬 封裝 MP4 中...';
+    dom.captureRecordStatus.classList.remove('hidden');
+    return;
+  }
+
+  dom.captureRecordBtn.disabled = false;
+  dom.captureRecordBtn.classList.toggle('recording', isRec);
+  dom.captureRecordBtn.textContent = isRec ? '⏹ 停止並存 MP4' : '⏺ 邊播邊錄 MP4';
+  dom.captureRecordStatus.classList.toggle('hidden', !isRec);
+  if (isRec) {
+    dom.captureRecordStatus.textContent = `🔴 ${formatTime(elapsedSec)} · ${formatBytes(bytesWritten)}`;
+    dom.platformBadge.textContent = '🔴 分頁邊播邊錄';
+  } else if (state.mode === 'capture') {
+    dom.platformBadge.textContent = 'Chrome 分頁即時翻';
+  }
+}
+
+async function startTabRecording() {
+  if (state.mode !== 'capture' || !state.captureStream) {
+    showToast('請先擷取一個 Chrome 分頁再開始錄影');
+    return;
+  }
+  if (state.tabRecorder?.active || state.recFinalizing) return;
+
+  const title = (dom.videoTitle?.textContent || '').trim() || '分頁錄影';
+  const recorder = new TabStreamRecorder({
+    onProgress: ({ elapsedSec, bytesWritten }) => {
+      updateCaptureRecordUI({ elapsedSec, bytesWritten });
+    },
+    onError: (err) => {
+      showToast(`錄影串流警告：${err?.message || '寫入異常'}`, 4500);
+    },
+  });
+
+  state.tabRecorder = recorder;
+  state.recStartMs = Date.now();
+  state.recCues = [];
+
+  try {
+    const info = await recorder.start(state.captureStream, {
+      title,
+      preferLocalHelper: true,
+    });
+    updateCaptureRecordUI({ elapsedSec: 0, bytesWritten: 0 });
+    if (info.mode === 'local-server') {
+      showToast(
+        '🔴 已開始邊播邊錄（直接串流存成 MP4、不吃記憶體）！用「✂️ 框選鎖定主影片」後停止會自動裁切存檔',
+        5000
+      );
+    } else {
+      showToast('🔴 已開始瀏覽器錄製（停止後將自動下載影片與字幕；若開本機助手可不吃記憶體並直存 MP4）', 5500);
+    }
+  } catch (err) {
+    state.tabRecorder = null;
+    updateCaptureRecordUI();
+    showToast(`無法啟動邊播邊錄：${err.message}`, 5000);
+  }
+}
+
+async function stopTabRecordingAndSave() {
+  const recorder = state.tabRecorder;
+  if (!recorder || state.recFinalizing) return null;
+
+  state.recFinalizing = true;
+  const hasCrop = Boolean(state.activeCrop && (state.activeCrop.w < 0.985 || state.activeCrop.h < 0.985));
+  updateCaptureRecordUI();
+  setStatus('working', hasCrop ? '✂️ 正在依框選範圍裁切並封裝 MP4...' : '🎬 正在封裝標準 MP4 並儲存字幕...');
+
+  const alignedCues = state.recCues.slice();
+  const srtContent = alignedCues.length > 0 ? serializeCuesToSrt(alignedCues) : '';
+  const finalTitle = (dom.videoTitle?.textContent || '').trim() || recorder.title;
+
+  try {
+    const res = await recorder.stop({
+      title: finalTitle,
+      srtContent,
+      crop: hasCrop ? state.activeCrop : null,
+    });
+    state.tabRecorder = null;
+    state.recFinalizing = false;
+    updateCaptureRecordUI();
+
+    if (!res || !res.ok) {
+      if (res?.error) showToast(res.error, 4000);
+      setStatus('ready', '錄製已結束');
+      return null;
+    }
+
+    if (res.mode === 'local-server' && res.job) {
+      state.lastSavedRecordingJob = res.job;
+      // Persist aligned subtitles to IndexedDB + Google Drive Cloud Vault by the MP4's exact fingerprint!
+      if (alignedCues.length > 0 && res.job.fingerprint) {
+        const mediaKey = `file_${res.job.fingerprint}_${state.settings.targetLang}`;
+        const identity = {
+          mediaKey,
+          fingerprint: res.job.fingerprint,
+          fileName: res.job.fileName,
+          fileSize: res.job.fileSize,
+          targetLang: state.settings.targetLang,
+        };
+        const payload = {
+          mediaKey,
+          cues: alignedCues,
+          complete: true,
+          detectedLang: '',
+          duration: Math.max(0, Math.round((Date.now() - state.recStartMs) / 1000)),
+          chunkSec: state.settings.chunkSec,
+          doneIndices: [],
+          updatedAt: Date.now(),
+        };
+        idbSaveSubtitle(mediaKey, payload).catch(() => {});
+        if (isCloudConfigured(state.settings)) {
+          saveCloudSubtitle(state.settings, {
+            mediaKey,
+            mediaType: 'file',
+            fingerprint: identity.fingerprint,
+            title: res.job.title,
+            fileName: res.job.fileName,
+            fileSize: res.job.fileSize,
+            targetLang: state.settings.targetLang,
+            cueCount: alignedCues.length,
+            duration: payload.duration,
+            complete: true,
+            srtText: srtContent,
+          }).catch(() => {});
+        }
+      }
+      const subMsg = res.srtSaved ? `＋ 自動存檔 ${alignedCues.length} 句 .SRT 字幕` : '';
+      setStatus('ready', `✅ 已存成標準 MP4（${formatBytes(res.job.fileSize)}）${subMsg}`);
+      showToast(
+        `✅ 錄製完成！已存成「${res.job.fileName}」（${formatBytes(res.job.fileSize)}）${subMsg}，點「📂 下載紀錄」可立即重看！`,
+        6500
+      );
+      return res;
+    }
+
+    setStatus('ready', `✅ 已下載錄影檔 ${res.fileName || ''}`);
+    showToast(`✅ 錄製完成！已下載 ${res.fileName}${res.srtSaved ? ' 與 .SRT 字幕檔' : ''}`, 5000);
+    return res;
+  } catch (err) {
+    state.tabRecorder = null;
+    state.recFinalizing = false;
+    updateCaptureRecordUI();
+    setStatus('error', `封裝 MP4 失敗：${err.message}`);
+    showToast(`封裝 MP4 失敗：${err.message}`, 6000);
+    return null;
+  }
 }
 
 async function startLiveAudioPipeline() {
@@ -3260,6 +3480,13 @@ async function drainVadQueue() {
 
 function stopTabCaptureInternal() {
   state.liveQueue = [];
+  if (state.tabRecorder) {
+    state.tabRecorder.abort();
+    state.tabRecorder = null;
+  }
+  state.recFinalizing = false;
+  state.recCues = [];
+  updateCaptureRecordUI();
   if (state.audioCapture) {
     state.audioCapture.stop();
     state.audioCapture = null;
@@ -3839,6 +4066,7 @@ async function downloadAndAutoPlayUrl(rawInput, { quality = '' } = {}) {
   dom.platformBadge.textContent = '高速下載中';
   dom.videoTitle.textContent = url;
   dom.stageDownloadOverlay?.classList.remove('hidden');
+  dom.stageDlFallbackRecBtn?.classList.add('hidden');
   dom.stageDlTitle.textContent = '⬇️ 正在解析並高速下載影片...';
   dom.stageDlMeta.textContent = '完成後將自動載入播放器，並自動雲端媒合或產生完整字幕（不限檔案大小）';
   if (dom.stageDlFill) dom.stageDlFill.style.width = '6%';
@@ -3894,13 +4122,25 @@ async function downloadAndAutoPlayUrl(rawInput, { quality = '' } = {}) {
           dom.stageDlMeta.textContent = cur.error || '請確認網址是否有效';
           setStatus('error', cur.status === 'cancelled' ? '已取消下載' : '下載失敗');
           if (cur.status === 'error') {
+            dom.stageDlFallbackRecBtn?.classList.remove('hidden');
+            dom.subZh.classList.remove('interim');
+            dom.subZh.textContent = '此網站限制直接網址下載 — 點上方「⏺ 改用分頁邊播邊錄」即可邊看中文字幕邊存成 MP4！';
+            dom.subOrig.textContent = '錄製完成的 MP4 會自動存到「下載\\影譯字幕下載」並自動配對字幕';
             showToast(cur.error || '下載失敗', 6500);
+          } else {
+            dom.subZh.classList.remove('interim');
+            dom.subZh.textContent = '已取消下載';
+            dom.subOrig.textContent = '';
           }
         }
       } catch (err) {
         stopInlineDownloadPolling();
         dom.stageDlTitle.textContent = '❌ 與本機下載助手連線中斷';
         dom.stageDlMeta.textContent = err.message || '請確認本機下載助手視窗仍在執行中';
+        dom.stageDlFallbackRecBtn?.classList.remove('hidden');
+        dom.subZh.classList.remove('interim');
+        dom.subZh.textContent = '與本機下載助手連線中斷，可重開捷徑或改用「⏺ 分頁邊播邊錄」';
+        dom.subOrig.textContent = '';
         setStatus('error', '與本機下載助手連線中斷');
       }
     };
@@ -4214,6 +4454,25 @@ function bindEvents() {
 
   dom.tabCaptureBtn.addEventListener('click', () => startTabCapture());
   dom.fallbackCaptureBtn.addEventListener('click', () => startTabCapture());
+  dom.fallbackRecordTabBtn?.addEventListener('click', () =>
+    startTabCapture({
+      autoRecord: true,
+      preferredTitle: deriveTitleFromUrl(state.source?.url || dom.videoUrlInput?.value || ''),
+    })
+  );
+  dom.stageDlFallbackRecBtn?.addEventListener('click', () =>
+    startTabCapture({
+      autoRecord: true,
+      preferredTitle: deriveTitleFromUrl(dom.videoUrlInput?.value || ''),
+    })
+  );
+  dom.captureRecordBtn?.addEventListener('click', async () => {
+    if (state.tabRecorder?.active) {
+      await stopTabRecordingAndSave();
+    } else {
+      await startTabRecording();
+    }
+  });
   dom.downloadVideoTopBtn?.addEventListener('click', () =>
     downloadAndAutoPlayUrl(dom.videoUrlInput?.value || '')
   );
@@ -4483,7 +4742,10 @@ function bindEvents() {
     clearVideoCrop();
     showToast('已還原完整分頁畫面');
   });
-  dom.stopCaptureBtn.addEventListener('click', () => {
+  dom.stopCaptureBtn.addEventListener('click', async () => {
+    if (state.tabRecorder?.active) {
+      await stopTabRecordingAndSave();
+    }
     stopTabCaptureInternal();
     setStatus('idle', '已停止分頁擷取');
   });

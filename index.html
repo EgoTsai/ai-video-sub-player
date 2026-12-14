@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.6.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.7.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,8 +27,8 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.6</span>
-            <span class="local-mode-tag hidden" id="localDirectBadge" title="本機直連模式：內建 yt-dlp＋ffmpeg 高速下載，免開分頁、免跨網域授權">⚡ 本機直連版</span>
+            <span class="version-tag">v1.7</span>
+            <span class="local-mode-tag hidden" id="localDirectBadge" title="本機直連模式：內建 yt-dlp＋ffmpeg 高速下載與邊播邊錄，免跨網域授權">⚡ 本機直連版</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -110,8 +110,8 @@
       </form>
 
       <div class="source-quick-actions">
-        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕">
-          <span>🖥️ 擷取 Chrome 分頁即時翻</span>
+        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕，並支援邊播邊錄成 MP4（不限網站、免繞過驗證）">
+          <span>🖥️ 分頁即時翻／邊播邊錄</span>
         </button>
         <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
           <span>📁 讀取影音檔</span>
@@ -171,6 +171,7 @@
             <div class="capture-left">
               <span class="live-dot"></span>
               <span class="capture-label">分頁即時翻譯中</span>
+              <span class="rec-pill hidden" id="captureRecordStatus" title="正在將分頁畫面與聲音直接串流寫入硬碟（不吃記憶體）">🔴 00:00 · 0 MB</span>
               <div class="audio-meter" title="分頁收音量">
                 <div class="audio-meter-fill" id="audioMeterFill"></div>
               </div>
@@ -180,7 +181,10 @@
                 <option value="vad">⚡ 極速串流（動態 VAD・超省）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
               </select>
-              <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊">
+              <button type="button" class="mini-btn rec-btn" id="captureRecordBtn" title="邊看邊把這個分頁的影片＋聲音串流錄成標準 MP4，並自動配對即時翻譯的 .SRT 字幕存檔">
+                ⏺ 邊播邊錄 MP4
+              </button>
+              <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊（錄影停止時也會自動裁切輸出）">
                 ✂️ 框選鎖定主影片
               </button>
               <button type="button" class="mini-btn hidden" id="resetCropBtn" title="還原為完整分頁畫面">
@@ -294,6 +298,9 @@
                   <div class="dl-progress-fill" id="stageDlFill" style="width: 6%"></div>
                 </div>
                 <div class="fallback-actions">
+                  <button type="button" class="primary-btn rec-fallback-btn hidden" id="stageDlFallbackRecBtn" title="直接擷取已開啟的 Chrome 影片分頁，一邊看即時中文字幕、一邊串流錄成標準 MP4 存檔（支援 100% 網站）">
+                    ⏺ 改用分頁邊播邊錄（即時翻＋存 MP4）
+                  </button>
                   <button type="button" class="secondary-btn" id="stageDlOpenQueueBtn">📂 畫質／下載清單</button>
                   <button type="button" class="secondary-btn danger-mini" id="stageDlCancelBtn">✕ 取消下載</button>
                 </div>
@@ -314,8 +321,11 @@
                   <button type="button" class="primary-btn" id="fallbackDownloadBtn">
                     ⬇️ 直接下載這部影片再看（推薦）
                   </button>
+                  <button type="button" class="secondary-btn rec-fallback-btn" id="fallbackRecordTabBtn">
+                    ⏺ 分頁邊播邊錄 MP4
+                  </button>
                   <button type="button" class="secondary-btn" id="fallbackCaptureBtn">
-                    🖥️ 改用分頁擷取即時翻譯
+                    🖥️ 只即時翻（不錄影）
                   </button>
                   <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn">
                     ↗ 開啟原網頁
@@ -686,6 +696,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.6.0"></script>
+  <script type="module" src="./app.js?v=1.7.0"></script>
 </body>
 </html>
