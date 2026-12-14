@@ -355,7 +355,7 @@ export class StreamAudioCapture {
     if (!this.speaking) {
       this.preRoll.push(frame);
       this.preRollSamples += frame.length;
-      const maxPre = Math.round(this.sampleRate * 0.26);
+      const maxPre = Math.round(this.sampleRate * 0.14);
       while (this.preRollSamples > maxPre && this.preRoll.length > 1) {
         const removed = this.preRoll.shift();
         this.preRollSamples -= removed.length;

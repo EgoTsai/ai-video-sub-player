@@ -16,11 +16,21 @@ const GENERATE_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 export const USD_TO_TWD = 32;
 
 export const MODEL_CATALOG_ORDER = [
+  'gemini-3.5-live-translate-preview',
+  'gemini-3.8-live',
   'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
   'gemini-4-hydrogen',
   'gemini-4-argon',
-  'gemini-3.8-live',
 ];
+
+export function getFastThinkingLevel(modelId) {
+  const id = String(modelId || '').toLowerCase();
+  if (id.includes('3.5-flash-lite') || id.includes('3.6-flash') || id.includes('3.1-flash-lite') || id.includes('3-flash')) {
+    return 'minimal';
+  }
+  return 'low';
+}
 
 export const TARGET_LANGUAGES = {
   'zh-TW': {
@@ -52,6 +62,28 @@ export function getModelPricing(modelId, now = new Date()) {
         audioInput: 0.30,
         cachedInput: 0.03,
         output: 2.50,
+      };
+    case 'gemini-3.8-flash':
+      return {
+        id,
+        label: '3.8 Flash',
+        tag: '均衡・快速',
+        input: isDec2026OrLater ? 0.75 : 0.75,
+        audioInput: 0.75,
+        cachedInput: 0.075,
+        output: 3.75,
+      };
+    case 'gemini-3.5-live-translate-preview':
+      return {
+        id,
+        label: '3.5 Live Translate',
+        tag: '即時同步口譯',
+        isLive: true,
+        input: 0.75,
+        audioInput: 2.50,
+        cachedInput: 0.075,
+        output: 4.50,
+        audioOutput: 12.00,
       };
     case 'gemini-4-hydrogen':
       return {
@@ -468,7 +500,7 @@ export async function translateYouTubeSegment({
       { type: 'text', text: prompt },
     ],
     generation_config: {
-      temperature: 0.2,
+      thinking_level: getFastThinkingLevel(model),
     },
     response_format: {
       type: 'text',
@@ -600,7 +632,7 @@ export async function translateAudioSegmentWithTimestamps({
           { type: 'audio', data: audioBase64, mime_type: mimeType },
           { type: 'text', text: prompt },
         ],
-        generation_config: { temperature: 0.15 },
+        generation_config: { thinking_level: getFastThinkingLevel(model) },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -783,7 +815,10 @@ export async function translateLiveAudioUtteranceStream({
           { type: 'audio', data: audioBase64, mime_type: mimeType },
           { type: 'text', text: prompt },
         ],
-        generation_config: { temperature: 0.15, max_output_tokens: 180 },
+        generation_config: {
+          max_output_tokens: 160,
+          thinking_level: getFastThinkingLevel(model),
+        },
       }),
       signal,
     });
@@ -842,7 +877,11 @@ export async function translateLiveAudioUtteranceStream({
               parts: [{ inlineData: { mimeType, data: audioBase64 } }, { text: prompt }],
             },
           ],
-          generationConfig: { temperature: 0.15, maxOutputTokens: 180 },
+          generationConfig: {
+            temperature: 0.15,
+            maxOutputTokens: 160,
+            thinkingConfig: { thinkingLevel: getFastThinkingLevel(model).toUpperCase() },
+          },
         }),
         signal,
       });
@@ -930,7 +969,7 @@ export async function translateLiveAudioUtterance({
           { type: 'audio', data: audioBase64, mime_type: mimeType },
           { type: 'text', text: prompt },
         ],
-        generation_config: { temperature: 0.15 },
+        generation_config: { thinking_level: getFastThinkingLevel(model) },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -983,7 +1022,7 @@ export async function testGeminiApiKey(apiKey, model = 'gemini-3.5-flash-lite') 
         model,
         store: false,
         input: '請只回覆 OK',
-        generation_config: { max_output_tokens: 16, temperature: 0 },
+        generation_config: { max_output_tokens: 16, thinking_level: getFastThinkingLevel(model) },
       },
     });
     reportUsage(model, data.usage);

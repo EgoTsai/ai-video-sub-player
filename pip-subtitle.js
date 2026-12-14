@@ -149,6 +149,25 @@ html, body {
 .pip-btn.hidden {
   display: none;
 }
+.pip-select {
+  appearance: auto;
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  background: rgba(15, 23, 42, 0.92);
+  color: #e2e8f0;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  max-width: 195px;
+  outline: none;
+}
+.pip-select:hover,
+.pip-select:focus {
+  border-color: rgba(45, 212, 191, 0.75);
+  color: #fff;
+}
 .pip-stage {
   flex: 1;
   min-height: 0;
@@ -255,6 +274,7 @@ export class FloatingSubtitlePiP {
       needsPickTab: false,
       showCloudBtn: false,
       cueCount: 0,
+      selectedModelValue: 'vad:gemini-3.5-flash-lite',
     };
   }
 
@@ -262,7 +282,7 @@ export class FloatingSubtitlePiP {
     return Boolean(this.pipWindow && !this.pipWindow.closed);
   }
 
-  async open({ width = 880, height = 152 } = {}) {
+  async open({ width = 940, height = 154 } = {}) {
     if (!isDocumentPiPSupported()) {
       throw new Error('此瀏覽器不支援置頂懸浮字幕條（請使用新版電腦版 Chrome / Edge）');
     }
@@ -324,6 +344,14 @@ export class FloatingSubtitlePiP {
             </div>
           </div>
           <div class="pip-actions">
+            <select class="pip-select" id="pipModelSelect" title="直接切換即時翻譯模型（切換後立刻生效，免切回主分頁）">
+              <option value="live-translate:gemini-3.5-live-translate-preview">🌐 3.5 Live Translate（極速同步）</option>
+              <option value="live:gemini-3.8-live">🚀 3.8 Live（極速同傳）</option>
+              <option value="vad:gemini-3.5-flash-lite">⚡ 3.5 Flash-Lite（最省）</option>
+              <option value="vad:gemini-3.8-flash">✨ 3.8 Flash（均衡）</option>
+              <option value="vad:gemini-4-hydrogen">💎 4 Hydrogen（高精準）</option>
+              <option value="vad:gemini-4-argon">🧠 4 Argon（旗艦）</option>
+            </select>
             <button type="button" class="pip-btn primary" id="pipPickTabBtn" title="選取正在播放影片的 Chrome 分頁開始即時翻譯（會自動留在原影片分頁，絕不暫停！）">🎙️ 選取影片分頁</button>
             <button type="button" class="pip-btn hidden" id="pipPauseBtn" title="暫停／繼續即時翻譯">⏸ 暫停</button>
             <button type="button" class="pip-btn" id="pipOrigBtn" title="顯示／隱藏原文">原文</button>
@@ -353,6 +381,7 @@ export class FloatingSubtitlePiP {
       dot: q('pipDot'),
       status: q('pipStatus'),
       meterFill: q('pipMeterFill'),
+      modelSelect: q('pipModelSelect'),
       pickTabBtn: q('pipPickTabBtn'),
       pauseBtn: q('pipPauseBtn'),
       origBtn: q('pipOrigBtn'),
@@ -369,6 +398,9 @@ export class FloatingSubtitlePiP {
       orig: q('pipOrig'),
     };
 
+    this.els.modelSelect.addEventListener('change', () => {
+      this.callbacks.onModelChange?.(this.els.modelSelect.value);
+    });
     this.els.pickTabBtn.addEventListener('click', () => this.callbacks.onPickTab?.(pipWin));
     this.els.ctaPickBtn.addEventListener('click', () => this.callbacks.onPickTab?.(pipWin));
     this.els.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause?.());
@@ -402,6 +434,11 @@ export class FloatingSubtitlePiP {
 
     this.els.pickTabBtn.textContent = s.capturing ? '🔄 換分頁' : '🎙️ 選取影片分頁';
     this.els.pickTabBtn.classList.toggle('primary', !s.capturing);
+
+    if (this.els.modelSelect && s.selectedModelValue && this.els.modelSelect.value !== s.selectedModelValue) {
+      const hasOpt = Array.from(this.els.modelSelect.options).some((o) => o.value === s.selectedModelValue);
+      if (hasOpt) this.els.modelSelect.value = s.selectedModelValue;
+    }
 
     this.els.pauseBtn.classList.toggle('hidden', !s.capturing);
     this.els.pauseBtn.textContent = s.paused ? '▶ 繼續' : '⏸ 暫停';

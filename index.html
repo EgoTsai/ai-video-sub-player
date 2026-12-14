@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.9</span>
+            <span class="version-tag">v1.9.1</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -41,7 +41,8 @@
           <span class="sr-only">AI 模型</span>
           <select id="quickModelSelect" class="quick-select">
             <option value="gemini-3.5-flash-lite">⚡ 3.5 Flash-Lite（最省）</option>
-            <option value="gemini-4-hydrogen">✨ 4 Hydrogen（高精準）</option>
+            <option value="gemini-3.8-flash">✨ 3.8 Flash（均衡）</option>
+            <option value="gemini-4-hydrogen">💎 4 Hydrogen（高精準）</option>
             <option value="gemini-4-argon">🧠 4 Argon（旗艦）</option>
           </select>
         </label>
@@ -170,8 +171,9 @@
             </div>
             <div class="capture-controls">
               <select id="liveEngineSelect" class="mini-select" title="選擇即時翻譯引擎">
-                <option value="vad">⚡ 極速串流（動態 VAD・超省）</option>
+                <option value="live-translate">🌐 3.5 Live Translate（連續極速同步・推薦）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
+                <option value="vad">⚡ 極速串流（短分段低延遲・最省）</option>
               </select>
               <button type="button" class="mini-btn pip-accent-mini" id="openPipFromCaptureBtn" title="彈出永遠置頂的透明懸浮字幕條，可直接回原影片分頁觀看、不再自動暫停！">
                 🪟 懸浮字幕條
@@ -208,8 +210,9 @@
                 <option value="pretranslate">⚡ 整檔記憶體預譯（≤220MB）</option>
               </select>
               <select id="localLiveEngineSelect" class="mini-select hidden" title="選擇即時語音翻譯引擎">
-                <option value="vad">⚡ 極速串流（動態 VAD）</option>
+                <option value="live-translate">🌐 3.5 Live Translate（連續極速同步）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
+                <option value="vad">⚡ 極速串流（短分段低延遲）</option>
               </select>
               <button type="button" class="mini-btn active" id="localRealtimeToggleBtn" title="暫停或開啟本機影音檔翻譯">
                 🚀 超前預譯：開
@@ -437,6 +440,7 @@
             <label for="settingsModelSelect">後台預譯／分段翻譯模型</label>
             <select id="settingsModelSelect">
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（最省・超快・推薦）</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash（均衡・快速）</option>
               <option value="gemini-4-hydrogen">gemini-4-hydrogen（G4 主力・翻譯更自然）</option>
               <option value="gemini-4-argon">gemini-4-argon（高階多模態）</option>
             </select>
@@ -613,6 +617,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.9.0"></script>
+  <script type="module" src="./app.js?v=1.9.1"></script>
 </body>
 </html>

@@ -7,10 +7,20 @@
  *  - Automatic graceful fallback if an optional setup field is rejected
  */
 
-import { TARGET_LANGUAGES, formatGlossaryInstruction, isValidModelId, redactSecrets } from './gemini-client.js';
+import { TARGET_LANGUAGES, formatGlossaryInstruction, isValidModelId, redactSecrets } from './gemini-client.js?v=1.9.1';
 
 const LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+const LIVE_TRANSLATE_LANG_CODES = {
+  'zh-TW': 'zh-Hant',
+  'zh-CN': 'zh-Hans',
+  en: 'en',
+};
+
+export function isLiveTranslateModel(modelId) {
+  return String(modelId || '').toLowerCase().includes('live-translate');
+}
 
 export function buildVideoLiveInstruction(targetLang = 'zh-TW', glossary = '') {
   const langCfg = TARGET_LANGUAGES[targetLang] || TARGET_LANGUAGES['zh-TW'];
@@ -40,6 +50,7 @@ export class VideoLiveTranslator {
     this.turnInputText = '';
     this.turnOutputText = '';
     this._lastUsageTotals = null;
+    this._idleFlushTimer = null;
 
     this.onStateChange = null;
     this.onPartial = null;
@@ -121,37 +132,62 @@ export class VideoLiveTranslator {
       ws.onopen = () => {
         this.connected = true;
         const modelResource = this.model.startsWith('models/') ? this.model : `models/${this.model}`;
-        const setup = {
-          model: modelResource,
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Kore' },
+        let setup;
+
+        if (isLiveTranslateModel(this.model)) {
+          // Dedicated low-latency continuous-stream Live Translation setup (gemini-3.5-live-translate-preview)
+          const targetCode = LIVE_TRANSLATE_LANG_CODES[targetLang] || 'zh-Hant';
+          const glossaryLine = formatGlossaryInstruction(glossary);
+          setup = {
+            model: modelResource,
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              translationConfig: {
+                targetLanguageCode: targetCode,
+                echoTargetLanguage: false,
               },
             },
-          },
-          systemInstruction: {
-            parts: [{ text: buildVideoLiveInstruction(targetLang, glossary) }],
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          contextWindowCompression: {
-            slidingWindow: {},
-          },
-          sessionResumption: handleToUse ? { handle: handleToUse } : {},
-        };
-
-        if (useFastVadConfig) {
-          setup.realtimeInputConfig = {
-            automaticActivityDetection: {
-              disabled: false,
-              startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
-              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-              prefixPaddingMs: 120,
-              silenceDurationMs: 280,
-            },
           };
+          if (glossaryLine) {
+            setup.systemInstruction = {
+              parts: [{ text: `翻譯成自然精簡的口語字幕。${glossaryLine}` }],
+            };
+          }
+        } else {
+          setup = {
+            model: modelResource,
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: 'Kore' },
+                },
+              },
+            },
+            systemInstruction: {
+              parts: [{ text: buildVideoLiveInstruction(targetLang, glossary) }],
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            contextWindowCompression: {
+              slidingWindow: {},
+            },
+            sessionResumption: handleToUse ? { handle: handleToUse } : {},
+          };
+
+          if (useFastVadConfig) {
+            setup.realtimeInputConfig = {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+                endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+                prefixPaddingMs: 100,
+                silenceDurationMs: 220,
+              },
+            };
+          }
         }
 
         try {
@@ -237,6 +273,10 @@ export class VideoLiveTranslator {
     this.intentionalClose = true;
     this.connected = false;
     this.setupDone = false;
+    if (this._idleFlushTimer) {
+      clearTimeout(this._idleFlushTimer);
+      this._idleFlushTimer = null;
+    }
     if (clearHandle) this.resumptionHandle = '';
     if (this.ws) {
       try {
@@ -321,7 +361,11 @@ export class VideoLiveTranslator {
       });
     }
 
-    if (sc.turnComplete || sc.interrupted) {
+    const commitCurrentTurn = () => {
+      if (this._idleFlushTimer) {
+        clearTimeout(this._idleFlushTimer);
+        this._idleFlushTimer = null;
+      }
       const original = this.turnInputText.trim();
       const translation = this.turnOutputText.trim();
       this.turnInputText = '';
@@ -329,6 +373,29 @@ export class VideoLiveTranslator {
       if ((original || translation) && this.onTurnComplete) {
         this.onTurnComplete({ original, translation: translation || original });
       }
+    };
+
+    // Continuous-stream Live Translate doesn't always emit turnComplete between sentences ->
+    // cleanly flush on sentence punctuation or brief pause so subtitles never pile up!
+    if (updated) {
+      const outTrim = this.turnOutputText.trim();
+      const isTranslate = isLiveTranslateModel(this.model);
+      const hitSentenceEnd = outTrim.length >= 4 && /[。！？!?…\n]$/.test(outTrim);
+      const hitLengthCap = outTrim.length >= (isTranslate ? 30 : 42) && /[，,、；; ]$/.test(outTrim);
+      const hitHardCap = outTrim.length >= 48;
+
+      if (hitSentenceEnd || hitLengthCap || hitHardCap) {
+        commitCurrentTurn();
+      } else if (isTranslate && outTrim.length > 0) {
+        if (this._idleFlushTimer) clearTimeout(this._idleFlushTimer);
+        this._idleFlushTimer = setTimeout(() => {
+          if (this.turnOutputText.trim()) commitCurrentTurn();
+        }, 1500);
+      }
+    }
+
+    if (sc.turnComplete || sc.interrupted) {
+      commitCurrentTurn();
     }
   }
 }

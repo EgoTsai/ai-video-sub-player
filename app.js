@@ -13,14 +13,14 @@ import {
   translateLiveAudioUtteranceStream,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=1.4.0';
+} from './gemini-client.js?v=1.9.1';
 import {
   StreamAudioCapture,
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=1.6.0';
-import { VideoLiveTranslator } from './live-ws.js?v=1.4.0';
+} from './audio-capture.js?v=1.9.1';
+import { VideoLiveTranslator } from './live-ws.js?v=1.9.1';
 import {
   formatSrtTimestamp,
   parseSubtitleFile,
@@ -43,7 +43,7 @@ import {
   generateRandomCloudToken,
   buildGasVaultScriptTemplate,
 } from './cloud-sync.js?v=1.4.0';
-import { FloatingSubtitlePiP, isDocumentPiPSupported } from './pip-subtitle.js?v=1.9.0';
+import { FloatingSubtitlePiP, isDocumentPiPSupported } from './pip-subtitle.js?v=1.9.1';
 
 // ============================================================================
 // Constants & Default Settings
@@ -182,6 +182,7 @@ const state = {
   // Status mirror for Floating PiP Subtitle Bar
   lastStatusKind: 'idle',
   lastStatusText: '待命中',
+  liveClearTimer: null,
 
   // Sync timer
   syncTimer: null,
@@ -376,6 +377,9 @@ function setStatus(kind, text) {
 // ============================================================================
 
 const floatingPip = new FloatingSubtitlePiP({
+  onModelChange: (val) => {
+    handlePipModelChange(val);
+  },
   onPickTab: (pipWin) => {
     startTabCapture({ preferFloating: true, callerWindow: pipWin });
   },
@@ -416,6 +420,63 @@ const floatingPip = new FloatingSubtitlePiP({
   },
 });
 
+function getSelectedPipModelValue() {
+  const isLiveMode = state.mode === 'capture' || (state.mode === 'local' && state.localTranslateMode === 'realtime');
+  const eng = state.settings.liveEngine || 'vad';
+  if (isLiveMode || state.mode === 'empty' || state.mode === 'webpage') {
+    if (eng === 'live-translate') return 'live-translate:gemini-3.5-live-translate-preview';
+    if (eng === 'live') return 'live:gemini-3.8-live';
+  }
+  return `vad:${state.settings.model || 'gemini-3.5-flash-lite'}`;
+}
+
+function handlePipModelChange(rawVal) {
+  const str = String(rawVal || '');
+  const colonIdx = str.indexOf(':');
+  if (colonIdx === -1) return;
+  const eng = str.slice(0, colonIdx);
+  const modelId = str.slice(colonIdx + 1);
+
+  if (eng === 'live-translate' || eng === 'live') {
+    state.settings.liveEngine = eng;
+    state.settings.liveModel = modelId;
+  } else {
+    state.settings.liveEngine = 'vad';
+    state.settings.model = modelId;
+  }
+  saveSettingsToStorage();
+  applySettingsToUI();
+
+  if (state.mode === 'capture' && state.captureStream) {
+    state.liveQueue = [];
+    state.liveLatestDisplayedSeq = ++state.liveStreamSeq;
+    startLiveAudioPipeline();
+  } else if (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
+    state.liveQueue = [];
+    startLocalMediaRealtimePipeline();
+  } else {
+    showToast(`已切換翻譯模型：${modelId}`);
+  }
+  syncFloatingPip();
+}
+
+function scheduleLiveSubtitleFade() {
+  if (state.liveClearTimer) {
+    clearTimeout(state.liveClearTimer);
+    state.liveClearTimer = null;
+  }
+  if (state.mode !== 'capture') return;
+  state.liveClearTimer = setTimeout(() => {
+    state.liveClearTimer = null;
+    if (state.mode === 'capture' && !state.capturePaused) {
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = '';
+      dom.subOrig.textContent = '';
+      syncFloatingPip();
+    }
+  }, 5500);
+}
+
 function syncFloatingPip(override = {}) {
   if (!floatingPip.isOpen) return;
   const capturing = state.mode === 'capture' && Boolean(state.captureStream);
@@ -434,6 +495,7 @@ function syncFloatingPip(override = {}) {
     needsPickTab: !hasActiveMedia,
     showCloudBtn: isCloudConfigured(state.settings) && Boolean(state.mediaIdentity),
     cueCount: state.cues.length,
+    selectedModelValue: getSelectedPipModelValue(),
     ...override,
   });
 }
@@ -450,7 +512,7 @@ async function openFloatingSubtitleBar({ promptPickTab = false } = {}) {
     return false;
   }
   try {
-    await floatingPip.open({ width: 880, height: 152 });
+    await floatingPip.open({ width: 940, height: 154 });
     dom.floatingPipBtn?.classList.add('pip-active');
     syncFloatingPip(promptPickTab ? { needsPickTab: true } : {});
     return true;
@@ -1137,7 +1199,7 @@ function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
   saveSubtitleCache();
 }
 
-function appendLiveCue({ original, translation, startSec = null, endSec = null }) {
+function appendLiveCue({ original, translation, startSec = null, endSec = null, updateDisplay = true }) {
   let start;
   let end;
   if (typeof startSec === 'number' && Number.isFinite(startSec)) {
@@ -1145,12 +1207,12 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
     end = typeof endSec === 'number' && endSec > start ? endSec : start + 3.0;
   } else if (state.mode === 'local') {
     const cur = Number(dom.nativeVideo.currentTime) || 0;
-    start = Math.max(0, cur - 3.0);
+    start = Math.max(0, cur - 2.0);
     end = cur + 1.0;
   } else {
     const elapsedSec = Math.max(0, (Date.now() - state.captureStartMs) / 1000);
-    start = Math.max(0, elapsedSec - 3);
-    end = elapsedSec + 2.5;
+    start = Math.max(0, elapsedSec - 2);
+    end = elapsedSec + 2.0;
   }
 
   const cue = {
@@ -1168,10 +1230,13 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
     state.cues.shift();
   }
   state.lastTranslatedContext = cue.translation;
-  dom.subZh.classList.remove('interim');
-  dom.subZh.textContent = cue.translation;
-  dom.subOrig.textContent = cue.original;
-  syncFloatingPip();
+  if (updateDisplay) {
+    dom.subZh.classList.remove('interim');
+    dom.subZh.textContent = cue.translation;
+    dom.subOrig.textContent = cue.original;
+    syncFloatingPip();
+    scheduleLiveSubtitleFade();
+  }
   renderTranscriptList(true);
   if (state.mode === 'local') {
     saveSubtitleCache();
@@ -2851,13 +2916,14 @@ async function startLocalMediaRealtimePipeline() {
 
   state.audioCapture = new StreamAudioCapture({
     vadThreshold: 0.011,
-    silenceMs: 320,
-    softPauseMs: 170,
-    softFlushAfterMs: 1900,
-    maxChunkMs: 3000,
-    minChunkMs: 450,
+    silenceMs: 220,
+    softPauseMs: 120,
+    softFlushAfterMs: 1050,
+    maxChunkMs: 1900,
+    minChunkMs: 320,
     onLevel: (lvl) => {
       dom.localAudioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
+      floatingPip.updateLevel(lvl);
     },
     onVadChunk: (chunk) => {
       if (state.mode !== 'local' || state.localTranslateMode !== 'realtime' || !state.localRealtimeEnabled) return;
@@ -2871,8 +2937,11 @@ async function startLocalMediaRealtimePipeline() {
     },
   });
 
-  if (engine === 'live') {
-    setStatus('working', '正在連線 Gemini 3.8 Live 極速同傳串流...');
+  if (engine === 'live' || engine === 'live-translate') {
+    const liveModelId =
+      engine === 'live-translate' ? 'gemini-3.5-live-translate-preview' : state.settings.liveModel || 'gemini-3.8-live';
+    const liveLabel = engine === 'live-translate' ? '3.5 Live Translate 連續極速同步' : '3.8 Live 極速同傳';
+    setStatus('working', `正在連線 Gemini ${liveLabel}串流...`);
     const client = new VideoLiveTranslator();
     state.liveClient = client;
 
@@ -2886,6 +2955,7 @@ async function startLocalMediaRealtimePipeline() {
       if (original) {
         dom.subOrig.textContent = original;
       }
+      syncFloatingPip();
     };
     client.onTurnComplete = ({ original, translation }) => {
       if (state.mode !== 'local') return;
@@ -2898,7 +2968,7 @@ async function startLocalMediaRealtimePipeline() {
         client
           .connect({
             apiKey: state.settings.apiKey,
-            model: state.settings.liveModel,
+            model: liveModelId,
             targetLang: state.settings.targetLang,
             glossary: state.settings.glossary,
             resume: true,
@@ -2908,13 +2978,13 @@ async function startLocalMediaRealtimePipeline() {
     };
     client.onStateChange = (st, detail) => {
       if (st === 'ready') {
-        setStatus('live', '🚀 影音檔 3.8 Live 極速同傳進行中');
+        setStatus('live', `🚀 影音檔 ${liveLabel}進行中`);
         updateLocalToolbarUI();
       } else if (st === 'closed' && state.mode === 'local' && state.localTranslateMode === 'realtime') {
         client
           .connect({
             apiKey: state.settings.apiKey,
-            model: state.settings.liveModel,
+            model: liveModelId,
             targetLang: state.settings.targetLang,
             glossary: state.settings.glossary,
             resume: true,
@@ -2923,6 +2993,7 @@ async function startLocalMediaRealtimePipeline() {
             showToast('Live 連線中斷，已自動切回極速串流模式');
             state.settings.liveEngine = 'vad';
             saveSettingsToStorage();
+            applySettingsToUI();
             startLocalMediaRealtimePipeline();
           });
       } else if (st === 'error') {
@@ -2933,7 +3004,7 @@ async function startLocalMediaRealtimePipeline() {
     try {
       await client.connect({
         apiKey: state.settings.apiKey,
-        model: state.settings.liveModel,
+        model: liveModelId,
         targetLang: state.settings.targetLang,
         glossary: state.settings.glossary,
       });
@@ -2941,9 +3012,11 @@ async function startLocalMediaRealtimePipeline() {
       state.audioCapture.setPaused(dom.nativeVideo.paused);
       updateLocalToolbarUI();
     } catch (err) {
-      showToast(`3.8 Live 連線失敗（${err.message}），自動切換為極速串流模式`, 4500);
-      state.settings.liveEngine = 'vad';
+      const nextEng = engine === 'live-translate' ? 'live' : 'vad';
+      showToast(`${liveLabel}連線失敗（${err.message}），自動切換為 ${nextEng === 'live' ? '3.8 Live' : '極速串流'}模式`, 4500);
+      state.settings.liveEngine = nextEng;
       saveSettingsToStorage();
+      applySettingsToUI();
       await startLocalMediaRealtimePipeline();
     }
     return;
@@ -3206,12 +3279,12 @@ async function startLiveAudioPipeline() {
   }
 
   state.audioCapture = new StreamAudioCapture({
-    vadThreshold: 0.012,
-    silenceMs: 320,
-    softPauseMs: 170,
-    softFlushAfterMs: 1900,
-    maxChunkMs: 3000,
-    minChunkMs: 450,
+    vadThreshold: 0.011,
+    silenceMs: 220,
+    softPauseMs: 120,
+    softFlushAfterMs: 1050,
+    maxChunkMs: 1900,
+    minChunkMs: 320,
     onLevel: (lvl) => {
       dom.audioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
       floatingPip.updateLevel(lvl);
@@ -3227,11 +3300,15 @@ async function startLiveAudioPipeline() {
     },
   });
 
-  if (engine === 'live') {
-    setStatus('working', '正在連線 Gemini 3.8 Live 即時同傳串流...');
+  if (engine === 'live' || engine === 'live-translate') {
+    const liveModelId =
+      engine === 'live-translate' ? 'gemini-3.5-live-translate-preview' : state.settings.liveModel || 'gemini-3.8-live';
+    const liveLabel = engine === 'live-translate' ? '3.5 Live Translate 連續極速同步' : '3.8 Live 極速同傳';
+    setStatus('working', `正在連線 Gemini ${liveLabel}串流...`);
     dom.subZh.classList.add('interim');
-    dom.subZh.textContent = '⏳ 正在連線 Gemini 3.8 Live 超低延遲口譯引擎...';
+    dom.subZh.textContent = `⏳ 正在連線 Gemini ${liveLabel}引擎...`;
     dom.subOrig.textContent = '';
+    syncFloatingPip();
 
     const client = new VideoLiveTranslator();
     state.liveClient = client;
@@ -3246,6 +3323,7 @@ async function startLiveAudioPipeline() {
         dom.subOrig.textContent = original;
       }
       syncFloatingPip();
+      scheduleLiveSubtitleFade();
     };
     client.onTurnComplete = ({ original, translation }) => {
       if (translation || original) {
@@ -3257,7 +3335,7 @@ async function startLiveAudioPipeline() {
         client
           .connect({
             apiKey: state.settings.apiKey,
-            model: state.settings.liveModel,
+            model: liveModelId,
             targetLang: state.settings.targetLang,
             glossary: state.settings.glossary,
             resume: true,
@@ -3267,22 +3345,23 @@ async function startLiveAudioPipeline() {
     };
     client.onStateChange = (st, detail) => {
       if (st === 'ready') {
-        setStatus('live', '🚀 Gemini 3.8 Live 極速同傳進行中');
+        setStatus('live', `🌐 Gemini ${liveLabel}進行中`);
       } else if (st === 'closed' && state.mode === 'capture') {
         setStatus('working', 'Live 連線重連中...');
         client
           .connect({
             apiKey: state.settings.apiKey,
-            model: state.settings.liveModel,
+            model: liveModelId,
             targetLang: state.settings.targetLang,
             glossary: state.settings.glossary,
             resume: true,
           })
           .catch((e) => {
             setStatus('error', e.message);
-            showToast(`Live 重連失敗，已自動切回分段超省模式`, 4000);
+            showToast(`Live 重連失敗，已自動切回短分段極速模式`, 4000);
             state.settings.liveEngine = 'vad';
             saveSettingsToStorage();
+            applySettingsToUI();
             startLiveAudioPipeline();
           });
       } else if (st === 'error') {
@@ -3293,19 +3372,21 @@ async function startLiveAudioPipeline() {
     try {
       await client.connect({
         apiKey: state.settings.apiKey,
-        model: state.settings.liveModel,
+        model: liveModelId,
         targetLang: state.settings.targetLang,
         glossary: state.settings.glossary,
       });
       await state.audioCapture.startFromStream(state.captureStream, { mode: 'live' });
       dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '🎧 已連線！請直接在原影片按播放，即時中文字幕將自動浮現';
-      dom.subOrig.textContent = floatingPip.isOpen ? '直接留在原影片分頁觀看即可，不會自動暫停！' : '提示：若原網頁切分頁會暫停，點上方「🪟 懸浮字幕條」即可留在原網頁看！';
+      dom.subZh.textContent = `🎧 已連線（${liveLabel}）！直接在原影片按播放即邊聽邊譯`;
+      dom.subOrig.textContent = floatingPip.isOpen ? '直接留在原影片分頁觀看即可，不會自動暫停！' : '提示：點上方「🪟 懸浮字幕條」即可直接回原網頁看！';
       syncFloatingPip();
     } catch (err) {
-      showToast(`3.8 Live 連線失敗（${err.message}），自動切換為分段超省模式`, 4500);
-      state.settings.liveEngine = 'vad';
+      const nextEng = engine === 'live-translate' ? 'live' : 'vad';
+      showToast(`${liveLabel}連線失敗（${err.message}），自動切換為 ${nextEng === 'live' ? '3.8 Live' : '短分段極速'}模式`, 4500);
+      state.settings.liveEngine = nextEng;
       saveSettingsToStorage();
+      applySettingsToUI();
       await startLiveAudioPipeline();
     }
     return;
@@ -3326,8 +3407,10 @@ async function startLiveAudioPipeline() {
 }
 
 function enqueueVadTranslation(chunk) {
-  if (state.liveQueue.length >= 3) {
-    state.liveQueue.shift(); // Drop oldest backlog immediately if falling behind
+  // Strict zero-backlog policy: keep at most 1 newest pending utterance so subtitles NEVER drift behind!
+  chunk.capturedAt = Date.now();
+  while (state.liveQueue.length >= 1) {
+    state.liveQueue.shift();
   }
   state.liveQueue.push(chunk);
   drainVadQueue();
@@ -3337,9 +3420,15 @@ async function drainVadQueue() {
   const isRealtimeActive =
     state.mode === 'capture' ||
     (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled);
-  if (state.liveInFlight >= 3 || state.liveQueue.length === 0 || !isRealtimeActive) return;
+  if (state.liveInFlight >= 2 || state.liveQueue.length === 0 || !isRealtimeActive) return;
 
   const chunk = state.liveQueue.shift();
+  // Drop stale audio older than 4.5s before even calling API so we stay locked to live audio!
+  if (chunk.capturedAt && Date.now() - chunk.capturedAt > 4500) {
+    drainVadQueue();
+    return;
+  }
+
   const activeMode = state.mode;
   const myToken = state.sessionToken;
   const seq = ++state.liveStreamSeq;
@@ -3367,18 +3456,32 @@ async function drainVadQueue() {
           dom.subOrig.textContent = original;
         }
         syncFloatingPip();
+        scheduleLiveSubtitleFade();
       },
     });
     if (myToken !== state.sessionToken || state.mode !== activeMode) return;
     if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
     if (res.hasSpeech && (res.translation || res.original)) {
-      state.liveLatestDisplayedSeq = Math.max(state.liveLatestDisplayedSeq, seq);
+      const isStaleDisplay = seq < state.liveLatestDisplayedSeq;
+      if (!isStaleDisplay) {
+        state.liveLatestDisplayedSeq = seq;
+      }
       if (activeMode === 'local' && typeof chunk.mediaEndSec === 'number') {
         const endSec = chunk.mediaEndSec;
-        const startSec = Math.max(0, endSec - (chunk.durationSec || 2.5));
-        appendLiveCue({ original: res.original, translation: res.translation, startSec, endSec });
+        const startSec = Math.max(0, endSec - (chunk.durationSec || 1.8));
+        appendLiveCue({
+          original: res.original,
+          translation: res.translation,
+          startSec,
+          endSec,
+          updateDisplay: !isStaleDisplay,
+        });
       } else {
-        appendLiveCue({ original: res.original, translation: res.translation });
+        appendLiveCue({
+          original: res.original,
+          translation: res.translation,
+          updateDisplay: !isStaleDisplay,
+        });
       }
     }
   } catch (err) {
@@ -3394,6 +3497,10 @@ async function drainVadQueue() {
 function stopTabCaptureInternal() {
   state.liveQueue = [];
   state.capturePaused = false;
+  if (state.liveClearTimer) {
+    clearTimeout(state.liveClearTimer);
+    state.liveClearTimer = null;
+  }
   if (state.audioCapture) {
     state.audioCapture.stop();
     state.audioCapture = null;
@@ -4122,12 +4229,14 @@ function bindEvents() {
   dom.quickModelSelect.addEventListener('change', () => {
     state.settings.model = dom.quickModelSelect.value;
     saveSettingsToStorage();
+    syncFloatingPip();
     showToast(`已切換模型：${state.settings.model}`);
   });
 
   dom.liveEngineSelect.addEventListener('change', () => {
     state.settings.liveEngine = dom.liveEngineSelect.value;
     saveSettingsToStorage();
+    syncFloatingPip();
     if (state.mode === 'capture') {
       startLiveAudioPipeline();
     }
