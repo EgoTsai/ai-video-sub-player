@@ -12,7 +12,7 @@
  *     to 12kHz mono WAV base64 ready for Gemini!
  */
 
-import { encodeFloat32ToWavBase64 } from './audio-capture.js?v=3.0.0';
+import { encodeFloat32ToWavBase64 } from './audio-capture.js?v=3.1.0';
 
 const CHUNK_WAV_RATE = 12000;
 

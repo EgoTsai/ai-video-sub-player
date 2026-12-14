@@ -10,7 +10,7 @@
  * with Google Apps Script Web Apps (simple CORS request -> direct JSON response!).
  */
 
-import { parseSubtitleFile, serializeCuesToSrt } from './subtitle-io.js?v=3.0.0';
+import { parseSubtitleFile, serializeCuesToSrt } from './subtitle-io.js?v=3.1.0';
 
 function cleanEndpoint(url) {
   return String(url || '').trim().replace(/\/+$/, '');

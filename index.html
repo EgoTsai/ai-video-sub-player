@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=3.0.0" />
+  <link rel="stylesheet" href="./styles.css?v=3.1.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v3.0</span>
+            <span class="version-tag">v3.1</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -37,12 +37,22 @@
       </div>
 
       <div class="top-actions">
-        <button type="button" class="pill-btn accent-pill" id="localFileBtn" title="選擇電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV）">
+        <button type="button" class="pill-btn accent-pill" id="localFileBtn" title="選擇電腦裡的影片或音訊檔立即觀看並自動套用字幕">
           📁 讀取影音檔
+        </button>
+        <button type="button" class="pill-btn extract-pill" id="batchExtractBtn" title="不播放影片，直接靜音截取完整中文字幕並自動上傳 Google Drive（支援單檔或多檔批次）">
+          <span id="batchExtractBtnLabel">⚡ 免播放產字幕</span>
         </button>
         <input
           type="file"
           id="localFileInput"
+          accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.avi,.m4v,.mp3,.m4a,.wav,.flac,.ogg,.aac"
+          class="hidden"
+        />
+        <input
+          type="file"
+          id="batchFileInput"
+          multiple
           accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.avi,.m4v,.mp3,.m4a,.wav,.flac,.ogg,.aac"
           class="hidden"
         />
@@ -105,6 +115,9 @@
               <button type="button" class="mini-btn hidden" id="cloudSyncNowBtn" title="將目前字幕立即儲存至 Google Drive 雲端">
                 ☁️ 存雲端
               </button>
+              <button type="button" class="mini-btn" id="stageChangeFileBtn" title="開啟另一個影片或音訊檔案">
+                📂 換檔案
+              </button>
               <button type="button" class="mini-btn hidden" id="toggleTranscriptBtn" title="展開／收合右側雙語字幕總覽">
                 ☰ 收合字幕
               </button>
@@ -138,10 +151,13 @@
                 <p>支援 <strong>MP4 / MKV / WEBM / MOV / MP3 / M4A / WAV</strong>（不限檔案大小）。放入檔案後自動比對雲端字幕庫；若雲端尚無，免播放即在背景並發產生完整中文字幕並自動上傳歸檔。</p>
                 <div class="dropzone-cta-row">
                   <button type="button" class="primary-btn dropzone-pick-btn" id="heroPickFileBtn">
-                    📁 選擇本機影音檔（或直接拖曳到此處）
+                    📁 讀取影音檔觀看
+                  </button>
+                  <button type="button" class="secondary-btn hero-extract-btn" id="heroBatchExtractBtn">
+                    ⚡ 免播放產字幕存雲端
                   </button>
                   <button type="button" class="secondary-btn" id="heroCloudVaultBtn">
-                    ☁️ 查看雲端字幕庫
+                    ☁️ 雲端字幕庫
                   </button>
                 </div>
               </div>
@@ -436,9 +452,68 @@
     </div>
   </div>
 
+  <!-- Headless Silent Subtitle Extractor & Cloud Uploader Modal -->
+  <div class="modal-backdrop hidden" id="batchExtractModal" role="dialog" aria-modal="true" aria-labelledby="batchExtractTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="vault-header-title">
+          <h2 id="batchExtractTitle">⚡ 免播放截取字幕並上傳雲端</h2>
+          <span class="cue-count-badge" id="batchExtractSummaryBadge">待命中</span>
+        </div>
+        <button type="button" class="modal-close" id="closeBatchExtractBtn" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="notice-banner warn hidden" id="batchCloudWarnBanner">
+          <div>
+            <strong>尚未設定 Google Drive 雲端字幕庫</strong>
+            <span>目前字幕仍可免播放截取並存於本機與下載 .SRT；若想自動上傳雲端與跨裝置媒合，請先完成雲端設定。</span>
+          </div>
+          <button type="button" class="mini-btn" id="batchOpenSettingsBtn">⚙️ 去設定</button>
+        </div>
+
+        <div class="batch-dropzone" id="batchDropzone" role="button" tabindex="0" aria-label="選擇或拖曳多個影音檔進行免播放截取字幕">
+          <div class="batch-dropzone-icon">🎬 ➜ ☁️</div>
+          <div class="batch-dropzone-title">拖曳或點選 1 至多個影音檔（不播放影片，靜音截取字幕並自動上傳雲端）</div>
+          <div class="batch-dropzone-sub">
+            支援 MP4 / MOV / MKV / WEBM / MP3 / M4A / WAV（不限大小）・MP4 採用零記憶體高速抽音並自動綁定檔案指紋
+          </div>
+          <button type="button" class="primary-btn batch-pick-btn" id="batchPickFilesBtn">
+            ＋ 選擇影音檔（可複選多部）
+          </button>
+        </div>
+
+        <div class="batch-options-bar">
+          <label class="checkbox-row batch-skip-row">
+            <input type="checkbox" id="batchSkipCloudCheckbox" checked />
+            <span>若 Google Drive 雲端已有完整字幕，自動略過不重翻（省 API 額度）</span>
+          </label>
+          <span class="batch-status-summary" id="batchStatusSummary">尚未加入檔案</span>
+        </div>
+
+        <div class="batch-job-list" id="batchJobList">
+          <div class="transcript-empty">
+            選擇或拖曳影音檔到此處後，系統會在背景靜音抽取音軌、翻成台灣繁體中文字幕並自動上傳至 Google Drive。<br />
+            完成後之後只要「📁 讀取影音檔」即可秒速自動媒合套用（0.0 秒對嘴・$0 花費）！
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer batch-modal-footer">
+        <div class="batch-footer-left">
+          <button type="button" class="mini-btn" id="batchAddMoreBtn">＋ 加入檔案</button>
+          <button type="button" class="mini-btn danger-mini hidden" id="batchStopAllBtn">⏹ 停止全部</button>
+          <button type="button" class="mini-btn hidden" id="batchClearDoneBtn">🧹 清除已完成</button>
+        </div>
+        <div class="batch-footer-right">
+          <button type="button" class="secondary-btn" id="batchOpenCloudVaultBtn">☁️ 雲端字幕庫</button>
+          <button type="button" class="primary-btn" id="closeBatchExtractFooterBtn">最小化到背景</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=3.0.0"></script>
+  <script type="module" src="./app.js?v=3.1.0"></script>
 </body>
 </html>

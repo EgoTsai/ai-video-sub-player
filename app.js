@@ -1,11 +1,10 @@
 /**
- * app.js — Main Controller for 影譯字幕 v3.0
+ * app.js — Main Controller for 影譯字幕 v3.1
  *
- * Laser-focused Local Media + Automated Cloud Subtitle Workflow:
- *  1. 讀取本機影音檔（點擊或拖曳 MP4 / MKV / WEBM / MOV / MP3 / M4A / WAV / FLAC）
- *  2. 計算 3 點內容指紋（<5ms，改檔名也認得）並自動比對 Google Drive 雲端字幕庫
- *  3. 若雲端已有完整字幕 → 秒速自動套用（0.0 秒精準對嘴・$0 重複花費）
- *  4. 若雲端尚無字幕 → 免播放即在背景並發產生完整繁體中文字幕並自動上傳雲端（含排隊防漏單）
+ * Local Media Theater + Silent Headless Subtitle Extractor & Automated Cloud Sync:
+ *  1. YouTube 式自適應縮放劇院：依視窗高度自動等比縮放影片，下方永久保留清晰字幕區與控制列
+ *  2. 讀取影音檔觀看：計算 3 點內容指紋（<5ms）自動媒合 Google Drive 雲端字幕庫（0.0s 對嘴・$0）
+ *  3. 免播放截取字幕並上傳雲端（單檔／多檔批次）：不顯示畫面、不播聲音，零記憶體高速抽音並自動存雲端
  */
 
 import {
@@ -16,20 +15,20 @@ import {
   translateAudioSegmentWithTimestamps,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=3.0.0';
+} from './gemini-client.js?v=3.1.0';
 import {
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=3.0.0';
+} from './audio-capture.js?v=3.1.0';
 import {
   serializeCuesToSrt,
   computeLocalFileFingerprint,
   idbSaveSubtitle,
   idbGetSubtitle,
   idbDeleteSubtitle,
-} from './subtitle-io.js?v=3.0.0';
-import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=3.0.0';
+} from './subtitle-io.js?v=3.1.0';
+import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=3.1.0';
 import {
   isCloudConfigured,
   testCloudVaultConnection,
@@ -40,7 +39,8 @@ import {
   deleteCloudSubtitle,
   generateRandomCloudToken,
   buildGasVaultScriptTemplate,
-} from './cloud-sync.js?v=3.0.0';
+} from './cloud-sync.js?v=3.1.0';
+import { SilentSubtitleExtractor } from './silent-extractor.js?v=3.1.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -168,6 +168,9 @@ const dom = {
   statusText: $('statusText'),
   localFileBtn: $('localFileBtn'),
   localFileInput: $('localFileInput'),
+  batchExtractBtn: $('batchExtractBtn'),
+  batchExtractBtnLabel: $('batchExtractBtnLabel'),
+  batchFileInput: $('batchFileInput'),
   quickModelSelect: $('quickModelSelect'),
   costPillBtn: $('costPillBtn'),
   cloudVaultBtn: $('cloudVaultBtn'),
@@ -187,6 +190,7 @@ const dom = {
   subSourceBadge: $('subSourceBadge'),
   detectedLangBadge: $('detectedLangBadge'),
   cloudSyncNowBtn: $('cloudSyncNowBtn'),
+  stageChangeFileBtn: $('stageChangeFileBtn'),
   toggleTranscriptBtn: $('toggleTranscriptBtn'),
 
   localMediaToolbar: $('localMediaToolbar'),
@@ -200,6 +204,7 @@ const dom = {
   emptyStage: $('emptyStage'),
   emptyDropzone: $('emptyDropzone'),
   heroPickFileBtn: $('heroPickFileBtn'),
+  heroBatchExtractBtn: $('heroBatchExtractBtn'),
   heroCloudVaultBtn: $('heroCloudVaultBtn'),
   audioFileBackdrop: $('audioFileBackdrop'),
   audioDisc: $('audioDisc'),
@@ -276,6 +281,22 @@ const dom = {
   cloudVaultList: $('cloudVaultList'),
   openCloudSettingsFromVaultBtn: $('openCloudSettingsFromVaultBtn'),
   doneCloudVaultBtn: $('doneCloudVaultBtn'),
+
+  batchExtractModal: $('batchExtractModal'),
+  batchExtractSummaryBadge: $('batchExtractSummaryBadge'),
+  closeBatchExtractBtn: $('closeBatchExtractBtn'),
+  batchCloudWarnBanner: $('batchCloudWarnBanner'),
+  batchOpenSettingsBtn: $('batchOpenSettingsBtn'),
+  batchDropzone: $('batchDropzone'),
+  batchPickFilesBtn: $('batchPickFilesBtn'),
+  batchSkipCloudCheckbox: $('batchSkipCloudCheckbox'),
+  batchStatusSummary: $('batchStatusSummary'),
+  batchJobList: $('batchJobList'),
+  batchAddMoreBtn: $('batchAddMoreBtn'),
+  batchStopAllBtn: $('batchStopAllBtn'),
+  batchClearDoneBtn: $('batchClearDoneBtn'),
+  batchOpenCloudVaultBtn: $('batchOpenCloudVaultBtn'),
+  closeBatchExtractFooterBtn: $('closeBatchExtractFooterBtn'),
 
   toast: $('toast'),
 };
@@ -1613,6 +1634,8 @@ function updateLocalToolbarUI() {
   dom.localRealtimeToggleBtn.textContent = state.localAutoGenEnabled ? '⏸ 暫停產生' : '▶ 繼續產生';
 
   if (state.completeSubtitleLock) {
+    // Reclaim vertical viewport space for YouTube-style video scaling when subtitles are already ready
+    dom.localMediaToolbar.classList.add('hidden');
     dom.localLiveDot.classList.add('paused');
     dom.localModeLabel.textContent =
       state.subtitleSource === 'cloud-complete'
@@ -1620,6 +1643,7 @@ function updateLocalToolbarUI() {
         : '✅ 完整字幕已就緒（0 延遲・$0 費用）';
     dom.localRealtimeToggleBtn.classList.add('hidden');
   } else {
+    dom.localMediaToolbar.classList.remove('hidden');
     dom.localRealtimeToggleBtn.classList.remove('hidden');
     if (!state.localAutoGenEnabled || state.pretransPaused) {
       dom.localLiveDot.classList.add('paused');
@@ -2390,16 +2414,310 @@ function renderCloudVaultList() {
 }
 
 // ============================================================================
+// Headless Silent Subtitle Extractor & Cloud Uploader (v3.1)
+// ============================================================================
+
+function formatFileSizeBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+function downloadCuesAsSrt(cues, baseName) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    showToast('目前還沒有可匯出的字幕');
+    return;
+  }
+  const srtBody = serializeCuesToSrt(cues, { includeOriginal: state.settings.showOriginal });
+  const blob = new Blob(['\uFEFF' + srtBody], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeName = (baseName || 'subtitles')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .slice(0, 70);
+  a.href = url;
+  a.download = `${safeName}.srt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(`已下載 ${safeName}.srt（共 ${cues.length} 句）`);
+}
+
+let silentExtractor = null;
+
+function ensureSilentExtractor() {
+  if (silentExtractor) return silentExtractor;
+  silentExtractor = new SilentSubtitleExtractor({
+    getSettings: () => state.settings,
+    onChange: (jobs, summary) => renderBatchExtractUI(jobs, summary),
+    onJobComplete: (job) => {
+      if (job.cloudSaved) {
+        showToast(`☁️ 「${job.fileName}」字幕已存至 Google Drive（${job.cueCount} 句）`, 4200);
+      } else if (job.cueCount > 0) {
+        showToast(`✅ 「${job.fileName}」已免播放截取 ${job.cueCount} 句字幕`, 3800);
+      }
+      // If user is currently viewing this exact same file without complete subtitles, sync immediately!
+      if (
+        state.mode === 'local' &&
+        state.mediaIdentity?.mediaKey &&
+        job.mediaIdentity?.mediaKey === state.mediaIdentity.mediaKey &&
+        !state.completeSubtitleLock &&
+        job.cues.length > 0
+      ) {
+        applyMatchedSubtitles({
+          cues: job.cues,
+          source: job.cloudSaved ? 'cloud-complete' : 'local-complete',
+          detectedLang: job.detectedLang,
+          duration: job.durationSec,
+          syncToCloud: false,
+        });
+      }
+    },
+  });
+  return silentExtractor;
+}
+
+function openBatchExtractModal() {
+  const extractor = ensureSilentExtractor();
+  if (dom.batchCloudWarnBanner) {
+    dom.batchCloudWarnBanner.classList.toggle('hidden', isCloudConfigured(state.settings));
+  }
+  if (dom.batchSkipCloudCheckbox) {
+    dom.batchSkipCloudCheckbox.checked = extractor.skipIfCloudExists;
+  }
+  renderBatchExtractUI(extractor.getJobs(), extractor.getSummary());
+  dom.batchExtractModal?.classList.remove('hidden');
+}
+
+function closeBatchExtractModal() {
+  dom.batchExtractModal?.classList.add('hidden');
+}
+
+function enqueueBatchExtractFiles(fileList) {
+  const extractor = ensureSilentExtractor();
+  if (dom.batchSkipCloudCheckbox) {
+    extractor.setSkipIfCloudExists(dom.batchSkipCloudCheckbox.checked);
+  }
+  const added = extractor.addFiles(fileList);
+  if (added.length > 0) {
+    showToast(`⚡ 已加入 ${added.length} 個影音檔，開始免播放截取字幕並上傳雲端！`, 3500);
+  } else {
+    showToast('未選擇新的影音檔（或該檔案已在排程中）');
+  }
+}
+
+function renderBatchExtractUI(jobs, summary) {
+  // Always keep top-bar button synced so user sees live progress even when modal is minimized!
+  if (dom.batchExtractBtn && dom.batchExtractBtnLabel) {
+    dom.batchExtractBtn.classList.toggle('running', summary.running);
+    if (summary.running && summary.activeJob) {
+      dom.batchExtractBtnLabel.textContent = `⚡ 截取中 ${summary.activeIndex}/${summary.total} · ${summary.activeJob.progressPct}%`;
+    } else if (summary.running) {
+      dom.batchExtractBtnLabel.textContent = `⚡ 截取中 (${summary.done}/${summary.total})`;
+    } else {
+      dom.batchExtractBtnLabel.textContent = '⚡ 免播放產字幕';
+    }
+  }
+
+  if (dom.batchCloudWarnBanner) {
+    dom.batchCloudWarnBanner.classList.toggle('hidden', isCloudConfigured(state.settings));
+  }
+
+  if (dom.batchExtractSummaryBadge) {
+    if (summary.total === 0) {
+      dom.batchExtractSummaryBadge.textContent = '待命中';
+    } else if (summary.running) {
+      dom.batchExtractSummaryBadge.textContent = `進行中 ${summary.done}/${summary.total}`;
+    } else {
+      dom.batchExtractSummaryBadge.textContent = `已完成 ${summary.done}/${summary.total}`;
+    }
+  }
+
+  if (dom.batchStatusSummary) {
+    if (summary.total === 0) {
+      dom.batchStatusSummary.textContent = '尚未加入檔案';
+    } else {
+      const parts = [`共 ${summary.total} 檔`, `完成 ${summary.done}`];
+      if (summary.pending > 0) parts.push(`排隊 ${summary.pending}`);
+      if (summary.failed > 0) parts.push(`失敗 ${summary.failed}`);
+      dom.batchStatusSummary.textContent = parts.join(' · ');
+    }
+  }
+
+  if (dom.batchStopAllBtn) {
+    dom.batchStopAllBtn.classList.toggle('hidden', !summary.running);
+  }
+  if (dom.batchClearDoneBtn) {
+    const hasFinished = jobs.some((j) => ['done', 'done-cloud', 'cancelled', 'error'].includes(j.status));
+    dom.batchClearDoneBtn.classList.toggle('hidden', !hasFinished);
+  }
+
+  if (!dom.batchJobList) return;
+  if (jobs.length === 0) {
+    dom.batchJobList.innerHTML =
+      '<div class="transcript-empty">選擇或拖曳影音檔到此處後，系統會在背景靜音抽取音軌、翻成台灣繁體中文字幕並自動上傳至 Google Drive。<br />完成後之後只要「📁 讀取影音檔」即可秒速自動媒合套用（0.0 秒對嘴・$0 花費）！</div>';
+    return;
+  }
+
+  const extractor = ensureSilentExtractor();
+  dom.batchJobList.innerHTML = '';
+
+  for (const job of jobs) {
+    const isActive = ['checking', 'extracting', 'uploading'].includes(job.status);
+    const isDone = job.status === 'done' || job.status === 'done-cloud';
+    const isError = job.status === 'error';
+
+    const card = document.createElement('div');
+    card.className = `batch-job-card${isActive ? ' active' : isDone ? ' done' : isError ? ' error' : ''}`;
+
+    const metaParts = [formatFileSizeBytes(job.fileSize)];
+    if (job.durationSec > 0) metaParts.push(formatTime(job.durationSec));
+    if (job.cueCount > 0) metaParts.push(`${job.cueCount} 句`);
+    if (job.detectedLang) metaParts.push(`${job.detectedLang} → 中`);
+
+    const top = document.createElement('div');
+    top.className = 'batch-job-top';
+
+    const info = document.createElement('div');
+    info.className = 'batch-job-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'batch-job-name';
+    nameEl.textContent = job.fileName;
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'batch-job-meta';
+
+    const enginePill = document.createElement('span');
+    enginePill.className = 'batch-engine-pill';
+    enginePill.textContent = job.engineLabel || '排程中';
+    metaEl.appendChild(enginePill);
+
+    if (job.cloudSaved) {
+      const cloudPill = document.createElement('span');
+      cloudPill.className = 'batch-cloud-pill';
+      cloudPill.textContent = '☁️ 已存 Google Drive';
+      metaEl.appendChild(cloudPill);
+    }
+
+    const metaText = document.createElement('span');
+    metaText.textContent = metaParts.join(' · ');
+    metaEl.appendChild(metaText);
+
+    info.appendChild(nameEl);
+    info.appendChild(metaEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'batch-job-actions';
+
+    if (isDone) {
+      const watchBtn = document.createElement('button');
+      watchBtn.type = 'button';
+      watchBtn.className = 'mini-btn active';
+      watchBtn.textContent = '▶ 觀看';
+      watchBtn.title = '立即載入播放器觀看（自動套用剛產生的完整字幕）';
+      watchBtn.addEventListener('click', () => {
+        closeBatchExtractModal();
+        loadLocalVideoFile(job.file);
+      });
+      actions.appendChild(watchBtn);
+    }
+
+    if (job.cues.length > 0) {
+      const srtBtn = document.createElement('button');
+      srtBtn.type = 'button';
+      srtBtn.className = 'mini-btn';
+      srtBtn.textContent = '⬇ .SRT';
+      srtBtn.title = '下載 .srt 備份檔';
+      srtBtn.addEventListener('click', () => downloadCuesAsSrt(job.cues, job.fileName));
+      actions.appendChild(srtBtn);
+    }
+
+    if (job.driveUrl) {
+      const driveLink = document.createElement('a');
+      driveLink.href = job.driveUrl;
+      driveLink.target = '_blank';
+      driveLink.rel = 'noopener noreferrer';
+      driveLink.className = 'mini-btn';
+      driveLink.textContent = '↗ Drive';
+      actions.appendChild(driveLink);
+    }
+
+    if (isError || job.status === 'cancelled') {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'mini-btn';
+      retryBtn.textContent = '↻ 重試';
+      retryBtn.addEventListener('click', () => extractor.retryJob(job.id));
+      actions.appendChild(retryBtn);
+    }
+
+    if (isActive || job.status === 'queued') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'mini-btn danger-mini';
+      cancelBtn.textContent = '停止';
+      cancelBtn.addEventListener('click', () => extractor.cancelJob(job.id));
+      actions.appendChild(cancelBtn);
+    } else {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'mini-btn';
+      delBtn.textContent = '✕';
+      delBtn.title = '從清單移除';
+      delBtn.addEventListener('click', () => extractor.removeJob(job.id));
+      actions.appendChild(delBtn);
+    }
+
+    top.appendChild(info);
+    top.appendChild(actions);
+    card.appendChild(top);
+
+    const progRow = document.createElement('div');
+    progRow.className = 'batch-progress-row';
+    progRow.innerHTML =
+      `<div class="batch-progress-track"><div class="batch-progress-fill" style="width:${Math.max(0, Math.min(100, job.progressPct))}%"></div></div>` +
+      `<span class="batch-progress-pct">${job.progressPct}%</span>`;
+    card.appendChild(progRow);
+
+    const statusLine = document.createElement('div');
+    statusLine.className = 'batch-job-status';
+    statusLine.textContent = job.statusText;
+    card.appendChild(statusLine);
+
+    if (job.latestCue && isActive) {
+      const latest = document.createElement('div');
+      latest.className = 'batch-latest-cue';
+      latest.textContent = `最新字幕：${job.latestCue}`;
+      card.appendChild(latest);
+    }
+
+    dom.batchJobList.appendChild(card);
+  }
+}
+
+// ============================================================================
 // Event Binding & Boot
 // ============================================================================
 
 function bindEvents() {
   const triggerFilePicker = () => dom.localFileInput.click();
+  const triggerBatchFilePicker = () => dom.batchFileInput?.click();
   dom.localFileBtn.addEventListener('click', triggerFilePicker);
   dom.localChangeFileBtn.addEventListener('click', triggerFilePicker);
+  dom.stageChangeFileBtn?.addEventListener('click', triggerFilePicker);
   dom.heroPickFileBtn?.addEventListener('click', (ev) => {
     ev.stopPropagation();
     triggerFilePicker();
+  });
+  dom.batchExtractBtn?.addEventListener('click', openBatchExtractModal);
+  dom.heroBatchExtractBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openBatchExtractModal();
   });
   dom.heroCloudVaultBtn?.addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -2418,6 +2736,45 @@ function bindEvents() {
     if (file) loadLocalVideoFile(file);
     dom.localFileInput.value = '';
   });
+
+  // Headless Silent Subtitle Extractor Modal bindings
+  dom.batchFileInput?.addEventListener('change', (ev) => {
+    const files = Array.from(ev.target.files || []);
+    if (files.length > 0) enqueueBatchExtractFiles(files);
+    dom.batchFileInput.value = '';
+  });
+  dom.batchDropzone?.addEventListener('click', triggerBatchFilePicker);
+  dom.batchDropzone?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      triggerBatchFilePicker();
+    }
+  });
+  dom.batchPickFilesBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    triggerBatchFilePicker();
+  });
+  dom.batchAddMoreBtn?.addEventListener('click', triggerBatchFilePicker);
+  dom.batchSkipCloudCheckbox?.addEventListener('change', () => {
+    ensureSilentExtractor().setSkipIfCloudExists(dom.batchSkipCloudCheckbox.checked);
+  });
+  dom.batchStopAllBtn?.addEventListener('click', () => {
+    ensureSilentExtractor().stopAll();
+    showToast('⏹ 已停止背景截取排程');
+  });
+  dom.batchClearDoneBtn?.addEventListener('click', () => {
+    ensureSilentExtractor().clearCompleted();
+  });
+  dom.batchOpenSettingsBtn?.addEventListener('click', () => {
+    closeBatchExtractModal();
+    openSettingsModal();
+  });
+  dom.batchOpenCloudVaultBtn?.addEventListener('click', () => {
+    closeBatchExtractModal();
+    openCloudVaultModal();
+  });
+  dom.closeBatchExtractBtn?.addEventListener('click', closeBatchExtractModal);
+  dom.closeBatchExtractFooterBtn?.addEventListener('click', closeBatchExtractModal);
 
   dom.generateFullSubBtn?.addEventListener('click', () => {
     startFullSubtitleGeneration({ forceRestart: state.completeSubtitleLock });
@@ -2524,21 +2881,32 @@ function bindEvents() {
   document.addEventListener('dragover', (ev) => {
     if (ev.dataTransfer?.types?.includes('Files')) {
       ev.preventDefault();
-      dom.videoViewport.classList.add('drag-over');
+      if (dom.batchExtractModal && !dom.batchExtractModal.classList.contains('hidden')) {
+        dom.batchDropzone?.classList.add('drag-over');
+      } else {
+        dom.videoViewport.classList.add('drag-over');
+      }
     }
   });
   document.addEventListener('dragleave', (ev) => {
     if (ev.relatedTarget === null) {
       dom.videoViewport.classList.remove('drag-over');
+      dom.batchDropzone?.classList.remove('drag-over');
     }
   });
   document.addEventListener('drop', (ev) => {
     dom.videoViewport.classList.remove('drag-over');
+    dom.batchDropzone?.classList.remove('drag-over');
     const files = Array.from(ev.dataTransfer?.files || []);
-    const media = files.find(isMediaFile);
-    if (media) {
-      ev.preventDefault();
-      loadLocalVideoFile(media);
+    const mediaFiles = files.filter(isMediaFile);
+    if (mediaFiles.length === 0) return;
+    ev.preventDefault();
+    const batchOpen = dom.batchExtractModal && !dom.batchExtractModal.classList.contains('hidden');
+    if (batchOpen || mediaFiles.length > 1) {
+      openBatchExtractModal();
+      enqueueBatchExtractFiles(mediaFiles);
+    } else {
+      loadLocalVideoFile(mediaFiles[0]);
     }
   });
 
@@ -2809,7 +3177,7 @@ function bindEvents() {
     showToast('本月估算統計已歸零');
   });
 
-  [dom.settingsModal, dom.cloudVaultModal].filter(Boolean).forEach((backdrop) => {
+  [dom.settingsModal, dom.cloudVaultModal, dom.batchExtractModal].filter(Boolean).forEach((backdrop) => {
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop) {
         backdrop.classList.add('hidden');
@@ -2838,6 +3206,7 @@ function bindEvents() {
     if (ev.key === 'Escape') {
       closeSettingsModal();
       closeCloudVaultModal();
+      closeBatchExtractModal();
       return;
     }
     const tag = document.activeElement?.tagName;
