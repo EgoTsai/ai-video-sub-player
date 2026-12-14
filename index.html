@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com; media-src 'self' data: blob: https: http:; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://noembed.com https://www.youtube.com https:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://player.bilibili.com https://embed.nicovideo.jp https://www.dailymotion.com; object-src 'none'; base-uri 'self';"
+    content="default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com; media-src 'self' data: blob: https: http:; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://script.google.com https://script.googleusercontent.com https://noembed.com https://www.youtube.com https:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://player.bilibili.com https://embed.nicovideo.jp https://www.dailymotion.com; object-src 'none'; base-uri 'self';"
   />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>影譯字幕 — AI 影音即時翻譯播放器（日／英／韓 → 中文）</title>
@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.3.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.4.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.3.1</span>
+            <span class="version-tag">v1.4</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -48,6 +48,11 @@
 
         <button type="button" class="pill-btn cost-pill" id="costPillBtn" title="本月估算花費（點擊開啟設定與明細）">
           本月 NT$0.0
+        </button>
+
+        <button type="button" class="icon-btn" id="cloudVaultBtn" title="管理 Google Drive 雲端字幕庫與自動媒合清單">
+          <span>☁️</span>
+          <span class="btn-label" id="cloudVaultBtnLabel">雲端字幕庫</span>
         </button>
 
         <button type="button" class="icon-btn active-toggle" id="topTranscriptToggleBtn" title="收合或展開右側雙語字幕時間軸">
@@ -101,13 +106,22 @@
         <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕">
           <span>🖥️ 擷取 Chrome 分頁即時翻</span>
         </button>
-        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MP3/M4A/WAV），支援超前同步預譯 0 延遲">
-          <span>📁 讀取影音檔（0 延遲同步）</span>
+        <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
+          <span>📁 讀取影音檔</span>
+        </button>
+        <button type="button" class="secondary-btn import-sub-btn" id="importSubTopBtn" title="匯入既有的 .srt / .vtt / .ass 字幕檔，匯入後自動停用即時 AI 生成">
+          <span>📥 匯入字幕檔</span>
         </button>
         <input
           type="file"
           id="localFileInput"
           accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.avi,.m4v,.mp3,.m4a,.wav,.flac,.ogg,.aac"
+          class="hidden"
+        />
+        <input
+          type="file"
+          id="importSubFileInput"
+          accept=".srt,.vtt,.ass,.ssa,.json,text/plain"
           class="hidden"
         />
       </div>
@@ -134,7 +148,11 @@
               <span class="video-title" id="videoTitle">尚未載入影片</span>
             </div>
             <div class="stage-meta-right">
+              <span class="sub-mode-badge hidden" id="subSourceBadge">✅ 已匯入字幕（免即時生成）</span>
               <span class="lang-badge hidden" id="detectedLangBadge">日 → 中</span>
+              <button type="button" class="mini-btn hidden" id="cloudSyncNowBtn" title="將目前字幕儲存至 Google Drive 雲端並綁定此影片">
+                ☁️ 存雲端
+              </button>
               <button type="button" class="mini-btn hidden" id="toggleTranscriptBtn" title="展開／收合右側雙語字幕總覽">
                 ☰ 字幕列表
               </button>
@@ -328,6 +346,12 @@
               </div>
 
               <div class="ctrl-group">
+                <button type="button" class="ctrl-btn generate-sub-btn hidden" id="generateFullSubBtn" title="自動背景產生整部影片的完整 .srt 字幕檔並同步至雲端">
+                  ✨ 產生完整字幕
+                </button>
+                <button type="button" class="ctrl-btn" id="importSubBtn" title="匯入 .srt / .vtt / .ass 字幕檔，匯入後自動停用即時生成">
+                  📥 匯入字幕
+                </button>
                 <button type="button" class="ctrl-btn hidden" id="pretransPauseBtn" title="暫停或繼續後台自動預譯">
                   ⏸ 暫停預譯
                 </button>
@@ -442,6 +466,54 @@
           <div class="field-hint">遇到遊戲名、動漫角色、人名或術語時，填在這裡可大幅提升翻譯精準度。</div>
         </div>
 
+        <div class="cloud-settings-box">
+          <div class="cloud-settings-head">
+            <strong>☁️ Google Drive 雲端字幕庫（自動存檔・自動媒合）</strong>
+            <span class="cloud-pill" id="settingsCloudStatePill">未設定</span>
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="settingsAutoGenerateFull" checked />
+            <span>放入檔案或網址時，若雲端尚無字幕，自動背景產生完整字幕檔並存至雲端</span>
+          </label>
+
+          <div class="field-group">
+            <label for="cloudSyncUrlInput">Google Apps Script 網頁應用程式網址（.../exec）</label>
+            <input
+              type="url"
+              id="cloudSyncUrlInput"
+              class="text-input"
+              placeholder="https://script.google.com/macros/s/....../exec"
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label for="cloudSyncTokenInput">雲端專屬密鑰（保護你的 Google Drive 字幕庫）</label>
+              <div class="inline-links">
+                <button type="button" class="text-link-btn" id="generateCloudTokenBtn">隨機產生</button>
+                <button type="button" class="text-link-btn" id="toggleCloudTokenBtn">顯示</button>
+              </div>
+            </div>
+            <div class="key-input-row">
+              <input type="password" id="cloudSyncTokenInput" placeholder="vsub_..." autocomplete="off" />
+              <button type="button" class="secondary-btn" id="testCloudBtn">測試雲端</button>
+            </div>
+            <div class="field-hint" id="cloudTestStatus">
+              字幕檔會以標準 <code>.srt</code> 存放在你的「我的雲端硬碟 &gt; AIs &gt; 影譯字幕雲端庫」，之後再開同影片或網址就會自動媒合匯入、免重翻！
+            </div>
+          </div>
+
+          <div class="cloud-helper-actions">
+            <button type="button" class="mini-btn" id="copyGasScriptBtn">📋 複製 Apps Script 程式碼</button>
+            <a href="https://script.google.com/home" target="_blank" rel="noopener noreferrer" class="mini-btn">↗ 開啟 Apps Script</a>
+            <button type="button" class="mini-btn" id="copySyncLinkBtn" title="產生含金鑰與雲端設定的私密連結（僅透過瀏覽器本機 #hash 傳遞，不經伺服器），讓手機或其他電腦一鍵套用">
+              🔗 複製跨裝置同步連結
+            </button>
+          </div>
+        </div>
+
         <div class="usage-box">
           <div class="usage-box-head">
             <strong>📊 本月 Gemini API 估算用量</strong>
@@ -492,9 +564,40 @@
     </div>
   </div>
 
+  <!-- Cloud Subtitle Vault Modal -->
+  <div class="modal-backdrop hidden" id="cloudVaultModal" role="dialog" aria-modal="true" aria-labelledby="cloudVaultTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="vault-header-title">
+          <h2 id="cloudVaultTitle">☁️ Google Drive 雲端字幕庫</h2>
+          <span class="cue-count-badge" id="cloudVaultCountBadge">0 份</span>
+        </div>
+        <button type="button" class="modal-close" id="closeCloudVaultBtn" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="vault-toolbar">
+          <input type="search" id="cloudVaultSearch" class="panel-search" placeholder="搜尋已存雲端的影片名稱、檔名或 YouTube ID..." />
+          <div class="vault-toolbar-actions">
+            <button type="button" class="mini-btn" id="refreshCloudVaultBtn">↻ 重新整理</button>
+            <a href="https://drive.google.com/drive/folders/1fB8QoQC3W7ux4lAdXpdmINdXuNIE3G7a" target="_blank" rel="noopener noreferrer" class="mini-btn" id="openDriveVaultLink">
+              ↗ 開啟雲端資料夾
+            </a>
+          </div>
+        </div>
+        <div class="vault-list" id="cloudVaultList">
+          <div class="transcript-empty">載入雲端字幕清單中...</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="secondary-btn" id="openCloudSettingsFromVaultBtn">⚙️ 雲端設定</button>
+        <button type="button" class="primary-btn" id="doneCloudVaultBtn">關閉</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.3.1"></script>
+  <script type="module" src="./app.js?v=1.4.0"></script>
 </body>
 </html>

@@ -479,18 +479,22 @@ export class LocalLookAheadScout {
     overlapMediaSec = 1.2,
     maxLeadSec = 50,
     resumeLeadSec = 32,
+    fullScan = false,
     onSlice = null,
     onProgress = null,
     onLevel = null,
+    onComplete = null,
   } = {}) {
     this.firstSliceMediaSec = firstSliceMediaSec;
     this.sliceMediaSec = sliceMediaSec;
     this.overlapMediaSec = overlapMediaSec;
     this.maxLeadSec = maxLeadSec;
     this.resumeLeadSec = resumeLeadSec;
+    this.fullScan = Boolean(fullScan);
     this.onSlice = onSlice;
     this.onProgress = onProgress;
     this.onLevel = onLevel;
+    this.onComplete = onComplete;
 
     this.video = null;
     this.ctx = null;
@@ -599,6 +603,7 @@ export class LocalLookAheadScout {
       if (!this.running) return;
       this._flushSlice(true);
       this._emitProgress();
+      if (this.onComplete) this.onComplete();
     });
 
     this.running = true;
@@ -724,24 +729,34 @@ export class LocalLookAheadScout {
     }
   }
 
+  setFullScanMode(enabled) {
+    this.fullScan = Boolean(enabled);
+    if (this.fullScan && this.leadPaused && this.running && this.video && !this.userPaused && !this.video.ended) {
+      this.leadPaused = false;
+      this.video.playbackRate = this._computeScoutRate();
+      this.video.play().catch(() => {});
+      this._emitProgress();
+    }
+  }
+
   _checkLeadControl() {
     if (!this.running || !this.video || this.userPaused || this.isSeeking) return;
     const scoutTime = Number(this.video.currentTime) || 0;
     const leadSec = scoutTime - this.mainCurrentTime;
 
-    // Auto-catch-up if scout ever falls >3.5s behind main player (e.g. decode stall, fast scrub, or clear cache)
-    if (leadSec < -3.5 && !this.video.ended && Date.now() - this.lastCatchupJumpMs > 3500) {
+    // Auto-catch-up if scout ever falls >3.5s behind main player (skip catch-up when doing full-file sequential scan)
+    if (!this.fullScan && leadSec < -3.5 && !this.video.ended && Date.now() - this.lastCatchupJumpMs > 3500) {
       this.lastCatchupJumpMs = Date.now();
       this.jumpTo(this.mainCurrentTime + 0.5).catch(() => {});
       return;
     }
 
-    if (!this.leadPaused && leadSec >= this.maxLeadSec) {
+    if (!this.fullScan && !this.leadPaused && leadSec >= this.maxLeadSec) {
       this._flushSlice(true);
       this.leadPaused = true;
       this.video.pause();
       this._emitProgress();
-    } else if (this.leadPaused && leadSec < this.resumeLeadSec && !this.video.ended) {
+    } else if (this.leadPaused && (this.fullScan || leadSec < this.resumeLeadSec) && !this.video.ended) {
       this.leadPaused = false;
       this.video.playbackRate = this._computeScoutRate();
       this.video.play().catch(() => {});
