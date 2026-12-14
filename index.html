@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com; media-src 'self' data: blob: http://127.0.0.1:8788 http://localhost:8788 https: http:; connect-src 'self' http://127.0.0.1:8788 http://localhost:8788 https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://script.google.com https://script.googleusercontent.com https://noembed.com https://www.youtube.com https:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://player.bilibili.com https://embed.nicovideo.jp https://www.dailymotion.com; object-src 'none'; base-uri 'self';"
+    content="default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com; media-src 'self' data: blob: https: http:; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://script.google.com https://script.googleusercontent.com https://noembed.com https://www.youtube.com https:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://player.bilibili.com https://embed.nicovideo.jp https://www.dailymotion.com; object-src 'none'; base-uri 'self';"
   />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>影譯字幕 — AI 影音即時翻譯播放器（日／英／韓 → 中文）</title>
@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.7.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.8.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,8 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.7</span>
-            <span class="local-mode-tag hidden" id="localDirectBadge" title="本機直連模式：內建 yt-dlp＋ffmpeg 高速下載與邊播邊錄，免跨網域授權">⚡ 本機直連版</span>
+            <span class="version-tag">v1.8</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -101,17 +100,11 @@
         <button type="submit" class="primary-btn" id="loadUrlBtn">
           <span>載入並翻譯</span>
         </button>
-        <button type="button" class="secondary-btn download-video-btn" id="downloadVideoTopBtn" title="一鍵把網址影片下載成 MP4 並自動播放＋自動產生／媒合字幕（不限檔案大小・免開分頁）">
-          <span>⬇️ 下載並觀看</span>
-        </button>
-        <button type="button" class="icon-btn mini-dl-queue-btn" id="openDownloadQueueBtn" title="檢視已下載影片清單與切換下載畫質">
-          <span>📂 下載紀錄</span>
-        </button>
       </form>
 
       <div class="source-quick-actions">
-        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕，並支援邊播邊錄成 MP4（不限網站、免繞過驗證）">
-          <span>🖥️ 分頁即時翻／邊播邊錄</span>
+        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="擷取任意 Chrome 分頁的畫面與聲音，即時翻譯成中文字幕">
+          <span>🖥️ 擷取 Chrome 分頁即時翻</span>
         </button>
         <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
           <span>📁 讀取影音檔</span>
@@ -171,7 +164,6 @@
             <div class="capture-left">
               <span class="live-dot"></span>
               <span class="capture-label">分頁即時翻譯中</span>
-              <span class="rec-pill hidden" id="captureRecordStatus" title="正在將分頁畫面與聲音直接串流寫入硬碟（不吃記憶體）">🔴 00:00 · 0 MB</span>
               <div class="audio-meter" title="分頁收音量">
                 <div class="audio-meter-fill" id="audioMeterFill"></div>
               </div>
@@ -181,10 +173,7 @@
                 <option value="vad">⚡ 極速串流（動態 VAD・超省）</option>
                 <option value="live">🚀 3.8 Live 極速同傳</option>
               </select>
-              <button type="button" class="mini-btn rec-btn" id="captureRecordBtn" title="邊看邊把這個分頁的影片＋聲音串流錄成標準 MP4，並自動配對即時翻譯的 .SRT 字幕存檔">
-                ⏺ 邊播邊錄 MP4
-              </button>
-              <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊（錄影停止時也會自動裁切輸出）">
+              <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊">
                 ✂️ 框選鎖定主影片
               </button>
               <button type="button" class="mini-btn hidden" id="resetCropBtn" title="還原為完整分頁畫面">
@@ -288,25 +277,6 @@
               </div>
             </div>
 
-            <!-- Inline Stage Download Progress Overlay (1-click Download & Auto-Play!) -->
-            <div id="stageDownloadOverlay" class="webpage-fallback hidden">
-              <div class="fallback-card stage-dl-card">
-                <div class="fallback-icon">⬇️</div>
-                <h3 id="stageDlTitle">正在高速下載影片...</h3>
-                <p id="stageDlMeta">連線解析串流中，完成後將自動載入播放並自動比對／產生完整字幕！</p>
-                <div class="dl-progress-track stage-dl-track">
-                  <div class="dl-progress-fill" id="stageDlFill" style="width: 6%"></div>
-                </div>
-                <div class="fallback-actions">
-                  <button type="button" class="primary-btn rec-fallback-btn hidden" id="stageDlFallbackRecBtn" title="直接擷取已開啟的 Chrome 影片分頁，一邊看即時中文字幕、一邊串流錄成標準 MP4 存檔（支援 100% 網站）">
-                    ⏺ 改用分頁邊播邊錄（即時翻＋存 MP4）
-                  </button>
-                  <button type="button" class="secondary-btn" id="stageDlOpenQueueBtn">📂 畫質／下載清單</button>
-                  <button type="button" class="secondary-btn danger-mini" id="stageDlCancelBtn">✕ 取消下載</button>
-                </div>
-              </div>
-            </div>
-
             <!-- Webpage Fallback Overlay (for non-embeddable URLs) -->
             <div id="webpageFallback" class="webpage-fallback hidden">
               <div class="fallback-card">
@@ -318,14 +288,8 @@
                   <li>回到這裡點 <strong>「🖥️ 擷取 Chrome 分頁即時翻」</strong>，選取剛才的分頁並勾選「分享分頁音訊」，再用「✂️ 框選鎖定主影片」裁切出最大主畫面即可！</li>
                 </ol>
                 <div class="fallback-actions">
-                  <button type="button" class="primary-btn" id="fallbackDownloadBtn">
-                    ⬇️ 直接下載這部影片再看（推薦）
-                  </button>
-                  <button type="button" class="secondary-btn rec-fallback-btn" id="fallbackRecordTabBtn">
-                    ⏺ 分頁邊播邊錄 MP4
-                  </button>
-                  <button type="button" class="secondary-btn" id="fallbackCaptureBtn">
-                    🖥️ 只即時翻（不錄影）
+                  <button type="button" class="primary-btn" id="fallbackCaptureBtn">
+                    🖥️ 擷取分頁即時翻譯
                   </button>
                   <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn">
                     ↗ 開啟原網頁
@@ -631,71 +595,9 @@
     </div>
   </div>
 
-  <!-- Video Downloader Modal -->
-  <div class="modal-backdrop hidden" id="downloadModal" role="dialog" aria-modal="true" aria-labelledby="downloadModalTitle">
-    <div class="modal-card modal-card-wide">
-      <div class="modal-header">
-        <div class="vault-header-title">
-          <h2 id="downloadModalTitle">⬇️ 下載網站影片（免開分頁・下載後直接自動產字幕）</h2>
-          <span class="cloud-pill" id="dlHelperStatePill">偵測中...</span>
-        </div>
-        <button type="button" class="modal-close" id="closeDownloadModalBtn" aria-label="關閉">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="dl-helper-banner" id="dlHelperBanner">
-          <div id="dlHelperBannerText">正在檢查本機高速下載助手（127.0.0.1:8788）...</div>
-          <div class="dl-helper-actions">
-            <button type="button" class="mini-btn" id="recheckDlHelperBtn">↻ 重新偵測助手</button>
-            <a href="http://127.0.0.1:8788/" target="_blank" rel="noopener noreferrer" class="mini-btn active-toggle" id="openLocalDlPageLink" title="直接開啟本機直連完整版（自動帶入你的 API Key 與雲端字幕庫設定，完全免授權！）">
-              🚀 開啟本機直連版（自動帶入設定）
-            </a>
-            <button type="button" class="mini-btn hidden" id="openDlFolderBtn">📂 開啟下載資料夾</button>
-            <button type="button" class="mini-btn" id="copyYtDlpCmdBtn" title="若在沒開助手的電腦，可複製 yt-dlp 指令自行下載">📋 複製下載指令</button>
-          </div>
-        </div>
-
-        <form class="dl-form" id="dlForm" autocomplete="off">
-          <div class="field-group">
-            <label for="dlUrlInput">影片網頁網址（支援 YouTube、X、Bilibili、NicoNico、Vimeo、.m3u8、.mp4 等上千網站）</label>
-            <input
-              type="url"
-              id="dlUrlInput"
-              class="text-input"
-              placeholder="貼上想下載的影片網址..."
-              required
-            />
-          </div>
-          <div class="dl-form-row">
-            <select id="dlQualitySelect" class="text-input dl-quality-select" title="選擇下載畫質與格式">
-              <option value="720" selected>720p MP4（推薦・下載快且適合產字幕）</option>
-              <option value="1080">1080p MP4（高畫質）</option>
-              <option value="best">最佳畫質 MP4</option>
-              <option value="480">480p MP4（極速省空間）</option>
-              <option value="audio">僅下載音訊 M4A（超小・極速翻譯）</option>
-            </select>
-            <button type="submit" class="primary-btn" id="startDownloadBtn">⬇️ 開始下載</button>
-          </div>
-        </form>
-
-        <div class="dl-jobs-section">
-          <div class="dl-jobs-head">
-            <strong>下載進度與已下載影片</strong>
-            <span class="field-hint" id="dlDirHint">下載完成後可直接「一鍵載入觀看」或拖曳進播放器自動產字幕！</span>
-          </div>
-          <div class="dl-jobs-list" id="dlJobsList">
-            <div class="transcript-empty">貼上影片網址並按「⬇️ 開始下載」即可下載成標準 MP4。</div>
-          </div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="primary-btn" id="doneDownloadModalBtn">關閉</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.7.0"></script>
+  <script type="module" src="./app.js?v=1.8.0"></script>
 </body>
 </html>

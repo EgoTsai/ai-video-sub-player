@@ -31,7 +31,7 @@ import {
   idbGetSubtitle,
   idbDeleteSubtitle,
 } from './subtitle-io.js?v=1.4.0';
-import { Mp4AudioExtractor, createRemoteRangeFile } from './mp4-audio-extractor.js?v=1.6.0';
+import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=1.8.0';
 import {
   isCloudConfigured,
   testCloudVaultConnection,
@@ -43,21 +43,6 @@ import {
   generateRandomCloudToken,
   buildGasVaultScriptTemplate,
 } from './cloud-sync.js?v=1.4.0';
-import {
-  formatBytes,
-  isDirectMediaUrl,
-  isRunningOnLocalServer,
-  checkLocalDownloaderHealth,
-  fetchLocalDownloadJobs,
-  fetchLocalDownloadJob,
-  startLocalHelperDownload,
-  cancelLocalHelperDownload,
-  revealLocalDownloadedFile,
-  getLocalDownloadFileUrl,
-  buildYtDlpCliCommand,
-  downloadDirectUrlInBrowser,
-} from './video-downloader.js?v=1.7.0';
-import { TabStreamRecorder } from './tab-recorder.js?v=1.7.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -159,16 +144,6 @@ const state = {
   scoutSlicesSinceCloudSync: 0,
   segsSinceCloudSync: 0,
 
-  // Video Downloader (Local yt-dlp helper + browser direct download)
-  dlHelperOnline: false,
-  dlHelperInfo: null,
-  dlJobs: [],
-  dlBrowserJobs: [],
-  dlPollTimer: null,
-  activeInlineDlJobId: '',
-  inlineDlTimer: null,
-  pendingReferer: '',
-
   // Look-Ahead Scout (for unlimited-size local video/audio 0s sync)
   lookAheadScout: null,
   lookAheadQueue: [],
@@ -200,13 +175,6 @@ const state = {
   activeCrop: null,
   cropMode: false,
 
-  // Live Tab Recording (Streaming MP4 + synchronized SRT)
-  tabRecorder: null,
-  recStartMs: 0,
-  recCues: [],
-  recFinalizing: false,
-  lastSavedRecordingJob: null,
-
   // Sync timer
   syncTimer: null,
 };
@@ -220,7 +188,6 @@ const $ = (id) => document.getElementById(id);
 const dom = {
   statusDot: $('statusDot'),
   statusText: $('statusText'),
-  localDirectBadge: $('localDirectBadge'),
   quickModelSelect: $('quickModelSelect'),
   costPillBtn: $('costPillBtn'),
   cloudVaultBtn: $('cloudVaultBtn'),
@@ -234,8 +201,6 @@ const dom = {
   videoUrlInput: $('videoUrlInput'),
   clearUrlBtn: $('clearUrlBtn'),
   loadUrlBtn: $('loadUrlBtn'),
-  downloadVideoTopBtn: $('downloadVideoTopBtn'),
-  openDownloadQueueBtn: $('openDownloadQueueBtn'),
   tabCaptureBtn: $('tabCaptureBtn'),
   localFileBtn: $('localFileBtn'),
   importSubTopBtn: $('importSubTopBtn'),
@@ -261,8 +226,6 @@ const dom = {
   cropToggleBtn: $('cropToggleBtn'),
   resetCropBtn: $('resetCropBtn'),
   stopCaptureBtn: $('stopCaptureBtn'),
-  captureRecordBtn: $('captureRecordBtn'),
-  captureRecordStatus: $('captureRecordStatus'),
 
   localMediaToolbar: $('localMediaToolbar'),
   localLiveDot: $('localLiveDot'),
@@ -289,18 +252,9 @@ const dom = {
   captureVideo: $('captureVideo'),
   cropOverlay: $('cropOverlay'),
   cropSelectionBox: $('cropSelectionBox'),
-  stageDownloadOverlay: $('stageDownloadOverlay'),
-  stageDlTitle: $('stageDlTitle'),
-  stageDlMeta: $('stageDlMeta'),
-  stageDlFill: $('stageDlFill'),
-  stageDlFallbackRecBtn: $('stageDlFallbackRecBtn'),
-  stageDlOpenQueueBtn: $('stageDlOpenQueueBtn'),
-  stageDlCancelBtn: $('stageDlCancelBtn'),
   webpageFallback: $('webpageFallback'),
   webpageFallbackDesc: $('webpageFallbackDesc'),
   openOriginalPageLink: $('openOriginalPageLink'),
-  fallbackDownloadBtn: $('fallbackDownloadBtn'),
-  fallbackRecordTabBtn: $('fallbackRecordTabBtn'),
   fallbackCaptureBtn: $('fallbackCaptureBtn'),
 
   subtitleDock: $('subtitleDock'),
@@ -378,23 +332,6 @@ const dom = {
   cloudVaultList: $('cloudVaultList'),
   openCloudSettingsFromVaultBtn: $('openCloudSettingsFromVaultBtn'),
   doneCloudVaultBtn: $('doneCloudVaultBtn'),
-
-  downloadModal: $('downloadModal'),
-  dlHelperStatePill: $('dlHelperStatePill'),
-  closeDownloadModalBtn: $('closeDownloadModalBtn'),
-  dlHelperBanner: $('dlHelperBanner'),
-  dlHelperBannerText: $('dlHelperBannerText'),
-  recheckDlHelperBtn: $('recheckDlHelperBtn'),
-  openLocalDlPageLink: $('openLocalDlPageLink'),
-  openDlFolderBtn: $('openDlFolderBtn'),
-  copyYtDlpCmdBtn: $('copyYtDlpCmdBtn'),
-  dlForm: $('dlForm'),
-  dlUrlInput: $('dlUrlInput'),
-  dlQualitySelect: $('dlQualitySelect'),
-  startDownloadBtn: $('startDownloadBtn'),
-  dlDirHint: $('dlDirHint'),
-  dlJobsList: $('dlJobsList'),
-  doneDownloadModalBtn: $('doneDownloadModalBtn'),
 
   toast: $('toast'),
 };
@@ -1095,19 +1032,6 @@ function appendLiveCue({ original, translation, startSec = null, endSec = null }
     createdAt: Date.now(),
   };
   state.cues.push(cue);
-  // Mirror translated live cue with exact timestamp relative to active MP4 recording start!
-  if (state.mode === 'capture' && state.tabRecorder?.active && state.recStartMs > 0) {
-    const recNowSec = Math.max(0, (Date.now() - state.recStartMs) / 1000);
-    const prevRec = state.recCues[state.recCues.length - 1];
-    const recStart = Math.max(prevRec ? prevRec.end + 0.05 : 0, recNowSec - 3.2);
-    const recEnd = Math.max(recStart + 2.2, recNowSec + 0.4);
-    state.recCues.push({
-      start: Number(recStart.toFixed(2)),
-      end: Number(recEnd.toFixed(2)),
-      original: cue.original,
-      translation: cue.translation,
-    });
-  }
   if (state.mode === 'local') {
     state.cues.sort((a, b) => a.start - b.start);
   }
@@ -1906,7 +1830,6 @@ function resetCurrentSession() {
   dom.nativeVideo.classList.add('hidden');
   dom.embedIframe.classList.add('hidden');
   dom.captureStage.classList.add('hidden');
-  dom.stageDownloadOverlay?.classList.add('hidden');
   dom.webpageFallback.classList.add('hidden');
   dom.captureToolbar.classList.add('hidden');
   dom.localMediaToolbar.classList.add('hidden');
@@ -2164,18 +2087,6 @@ async function mountDirectOrHlsVideo(parsed) {
         await loadScriptOnce('https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js');
         if (window.Hls && window.Hls.isSupported()) {
           const hls = new window.Hls();
-          let handedOff = false;
-          hls.on(window.Hls.Events.ERROR, (_ev, data) => {
-            if (data?.fatal && !handedOff && myToken === state.sessionToken) {
-              handedOff = true;
-              if (state.dlHelperOnline || isRunningOnLocalServer()) {
-                showToast('此 .m3u8 串流受跨網域限制，自動改用本機下載助手下載成 MP4...', 4500);
-                downloadAndAutoPlayUrl(parsed.url);
-              } else {
-                showToast('此 .m3u8 串流受瀏覽器跨網域限制，建議點「⬇️ 下載並觀看」或「🖥️ 分頁即時翻／邊播邊錄」', 5500);
-              }
-            }
-          });
           hls.loadSource(parsed.url);
           hls.attachMedia(dom.nativeVideo);
           state.hlsInstance = hls;
@@ -2658,15 +2569,6 @@ async function startFullSubtitleGeneration({ forceRestart = false } = {}) {
   showToast('✨ 已開始背景產生整部影片完整字幕檔，完成後自動存至雲端！', 4000);
 }
 
-async function loadLocalDownloadedJob(job) {
-  if (!job || !job.id) return;
-  const streamUrl = getLocalDownloadFileUrl(job.id);
-  const fileName = job.fileName || `${job.title || 'video'}.mp4`;
-  const remoteFile = createRemoteRangeFile(streamUrl, job.fileSize || 0, fileName);
-  remoteFile.presetFingerprint = job.fingerprint || '';
-  await loadLocalVideoFile(remoteFile);
-}
-
 async function loadLocalVideoFile(file) {
   if (!file) return;
   resetCurrentSession();
@@ -2676,7 +2578,7 @@ async function loadLocalVideoFile(file) {
   state.localTranslateMode = 'lookahead';
   state.localLookAheadEngine = 'none';
   state.localRealtimeEnabled = true;
-  state.localObjectUrl = file.isRemoteRange ? file.remoteUrl : URL.createObjectURL(file);
+  state.localObjectUrl = URL.createObjectURL(file);
 
   const audioOnly = isAudioOnlyFilename(file);
   dom.stageMeta.classList.remove('hidden');
@@ -2689,17 +2591,13 @@ async function loadLocalVideoFile(file) {
     : '🚀 正在準備字幕（支援自動產生完整字幕檔）...';
   updateLocalAudioStageUI(audioOnly);
 
-  if (file.isRemoteRange) {
-    dom.nativeVideo.crossOrigin = 'anonymous';
-  } else {
-    dom.nativeVideo.removeAttribute('crossorigin');
-  }
+  dom.nativeVideo.removeAttribute('crossorigin');
   dom.nativeVideo.src = state.localObjectUrl;
   dom.nativeVideo.classList.remove('hidden');
   updateLocalToolbarUI();
   updateSubtitleSourceBadgeUI();
 
-  // Step 1: Compute ultra-fast 3-point content fingerprint (<5ms, or 0ms for server-computed Range stream!)
+  // Step 1: Compute ultra-fast 3-point content fingerprint (<5ms)
   setStatus('working', isCloudConfigured(state.settings) ? '☁️ 正在計算檔案指紋並自動比對雲端字幕庫...' : '正在檢查本機字幕快取...');
   dom.subZh.classList.add('interim');
   dom.subZh.textContent = isCloudConfigured(state.settings)
@@ -2707,16 +2605,7 @@ async function loadLocalVideoFile(file) {
     : '⏳ 正在檢查已有字幕紀錄...';
   dom.subOrig.textContent = '';
 
-  const identity =
-    file.isRemoteRange && file.presetFingerprint
-      ? {
-          mediaKey: `file_${file.presetFingerprint}_${state.settings.targetLang}`,
-          fingerprint: file.presetFingerprint,
-          fileName: file.name || '',
-          fileSize: Number(file.size) || 0,
-          targetLang: state.settings.targetLang,
-        }
-      : await computeLocalFileFingerprint(file, state.settings.targetLang);
+  const identity = await computeLocalFileFingerprint(file, state.settings.targetLang);
   if (myToken !== state.sessionToken) return;
   state.mediaIdentity = identity;
   state.cacheKey = identity.mediaKey;
@@ -3024,20 +2913,9 @@ function loadScriptOnce(src) {
 // Chrome Tab Capture + Live Translation + Interactive Main-Video Crop Lock
 // ============================================================================
 
-function deriveTitleFromUrl(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || '').trim());
-    const segs = u.pathname.split('/').filter(Boolean);
-    const last = decodeURIComponent(segs[segs.length - 1] || u.hostname || '');
-    return last.replace(/\.(html?|php|aspx)$/i, '').slice(0, 70);
-  } catch {
-    return '';
-  }
-}
-
-async function startTabCapture({ autoRecord = false, preferredTitle = '' } = {}) {
-  if (!state.settings.apiKey && !autoRecord) {
-    showToast('請先設定 Gemini API Key 再啟動即時翻譯（或直接點邊播邊錄 MP4）');
+async function startTabCapture() {
+  if (!state.settings.apiKey) {
+    showToast('請先設定 Gemini API Key 再啟動即時翻譯');
     openSettingsModal();
     return;
   }
@@ -3083,10 +2961,9 @@ async function startTabCapture({ autoRecord = false, preferredTitle = '' } = {})
   dom.toggleTranscriptBtn.classList.remove('hidden');
   dom.captureToolbar.classList.remove('hidden');
   dom.captureStage.classList.remove('hidden');
-  dom.platformBadge.textContent = autoRecord ? '分頁邊播邊錄' : 'Chrome 分頁即時翻';
+  dom.platformBadge.textContent = 'Chrome 分頁即時翻';
   const trackLabel = stream.getVideoTracks()[0]?.label || '正在擷取的 Chrome 分頁';
-  const cleanTitle = String(preferredTitle || '').trim() || trackLabel;
-  dom.videoTitle.textContent = cleanTitle;
+  dom.videoTitle.textContent = trackLabel;
 
   dom.captureVideo.srcObject = stream;
   dom.captureVideo.muted = true; // Avoid double echo since original Chrome tab is playing audio!
@@ -3100,187 +2977,16 @@ async function startTabCapture({ autoRecord = false, preferredTitle = '' } = {})
     clearVideoCrop();
   }
 
-  // Listen for user clicking Chrome's built-in "Stop sharing" button -> save active recording first!
-  stream.getVideoTracks()[0]?.addEventListener('ended', async () => {
+  // Listen for user clicking Chrome's built-in "Stop sharing" button
+  stream.getVideoTracks()[0]?.addEventListener('ended', () => {
     if (state.mode === 'capture') {
-      if (state.tabRecorder?.active) {
-        await stopTabRecordingAndSave();
-      }
       stopTabCaptureInternal();
       setStatus('idle', '分頁擷取已結束');
+      showToast('已停止分頁擷取');
     }
   });
 
-  if (state.settings.apiKey) {
-    await startLiveAudioPipeline();
-  } else {
-    dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = '🔴 正在邊播邊錄分頁畫面與聲音！（尚未設定 Gemini API Key，如需同步即時翻譯請點右上角 ⚙️）';
-    dom.subOrig.textContent = '提示：錄完後隨時設定金鑰即可對錄好的 MP4 自動產生完整字幕';
-    dom.apiKeyBanner.classList.remove('hidden');
-  }
-
-  updateCaptureRecordUI();
-  if (autoRecord) {
-    await startTabRecording();
-  }
-}
-
-function updateCaptureRecordUI({ elapsedSec = 0, bytesWritten = 0 } = {}) {
-  if (!dom.captureRecordBtn || !dom.captureRecordStatus) return;
-  const isRec = Boolean(state.tabRecorder && state.tabRecorder.active);
-  const isFin = Boolean(state.recFinalizing);
-
-  if (isFin) {
-    dom.captureRecordBtn.disabled = true;
-    dom.captureRecordBtn.classList.add('recording');
-    dom.captureRecordBtn.textContent = '🎬 封裝 MP4 中...';
-    dom.captureRecordStatus.classList.remove('hidden');
-    return;
-  }
-
-  dom.captureRecordBtn.disabled = false;
-  dom.captureRecordBtn.classList.toggle('recording', isRec);
-  dom.captureRecordBtn.textContent = isRec ? '⏹ 停止並存 MP4' : '⏺ 邊播邊錄 MP4';
-  dom.captureRecordStatus.classList.toggle('hidden', !isRec);
-  if (isRec) {
-    dom.captureRecordStatus.textContent = `🔴 ${formatTime(elapsedSec)} · ${formatBytes(bytesWritten)}`;
-    dom.platformBadge.textContent = '🔴 分頁邊播邊錄';
-  } else if (state.mode === 'capture') {
-    dom.platformBadge.textContent = 'Chrome 分頁即時翻';
-  }
-}
-
-async function startTabRecording() {
-  if (state.mode !== 'capture' || !state.captureStream) {
-    showToast('請先擷取一個 Chrome 分頁再開始錄影');
-    return;
-  }
-  if (state.tabRecorder?.active || state.recFinalizing) return;
-
-  const title = (dom.videoTitle?.textContent || '').trim() || '分頁錄影';
-  const recorder = new TabStreamRecorder({
-    onProgress: ({ elapsedSec, bytesWritten }) => {
-      updateCaptureRecordUI({ elapsedSec, bytesWritten });
-    },
-    onError: (err) => {
-      showToast(`錄影串流警告：${err?.message || '寫入異常'}`, 4500);
-    },
-  });
-
-  state.tabRecorder = recorder;
-  state.recStartMs = Date.now();
-  state.recCues = [];
-
-  try {
-    const info = await recorder.start(state.captureStream, {
-      title,
-      preferLocalHelper: true,
-    });
-    updateCaptureRecordUI({ elapsedSec: 0, bytesWritten: 0 });
-    if (info.mode === 'local-server') {
-      showToast(
-        '🔴 已開始邊播邊錄（直接串流存成 MP4、不吃記憶體）！用「✂️ 框選鎖定主影片」後停止會自動裁切存檔',
-        5000
-      );
-    } else {
-      showToast('🔴 已開始瀏覽器錄製（停止後將自動下載影片與字幕；若開本機助手可不吃記憶體並直存 MP4）', 5500);
-    }
-  } catch (err) {
-    state.tabRecorder = null;
-    updateCaptureRecordUI();
-    showToast(`無法啟動邊播邊錄：${err.message}`, 5000);
-  }
-}
-
-async function stopTabRecordingAndSave() {
-  const recorder = state.tabRecorder;
-  if (!recorder || state.recFinalizing) return null;
-
-  state.recFinalizing = true;
-  const hasCrop = Boolean(state.activeCrop && (state.activeCrop.w < 0.985 || state.activeCrop.h < 0.985));
-  updateCaptureRecordUI();
-  setStatus('working', hasCrop ? '✂️ 正在依框選範圍裁切並封裝 MP4...' : '🎬 正在封裝標準 MP4 並儲存字幕...');
-
-  const alignedCues = state.recCues.slice();
-  const srtContent = alignedCues.length > 0 ? serializeCuesToSrt(alignedCues) : '';
-  const finalTitle = (dom.videoTitle?.textContent || '').trim() || recorder.title;
-
-  try {
-    const res = await recorder.stop({
-      title: finalTitle,
-      srtContent,
-      crop: hasCrop ? state.activeCrop : null,
-    });
-    state.tabRecorder = null;
-    state.recFinalizing = false;
-    updateCaptureRecordUI();
-
-    if (!res || !res.ok) {
-      if (res?.error) showToast(res.error, 4000);
-      setStatus('ready', '錄製已結束');
-      return null;
-    }
-
-    if (res.mode === 'local-server' && res.job) {
-      state.lastSavedRecordingJob = res.job;
-      // Persist aligned subtitles to IndexedDB + Google Drive Cloud Vault by the MP4's exact fingerprint!
-      if (alignedCues.length > 0 && res.job.fingerprint) {
-        const mediaKey = `file_${res.job.fingerprint}_${state.settings.targetLang}`;
-        const identity = {
-          mediaKey,
-          fingerprint: res.job.fingerprint,
-          fileName: res.job.fileName,
-          fileSize: res.job.fileSize,
-          targetLang: state.settings.targetLang,
-        };
-        const payload = {
-          mediaKey,
-          cues: alignedCues,
-          complete: true,
-          detectedLang: '',
-          duration: Math.max(0, Math.round((Date.now() - state.recStartMs) / 1000)),
-          chunkSec: state.settings.chunkSec,
-          doneIndices: [],
-          updatedAt: Date.now(),
-        };
-        idbSaveSubtitle(mediaKey, payload).catch(() => {});
-        if (isCloudConfigured(state.settings)) {
-          saveCloudSubtitle(state.settings, {
-            mediaKey,
-            mediaType: 'file',
-            fingerprint: identity.fingerprint,
-            title: res.job.title,
-            fileName: res.job.fileName,
-            fileSize: res.job.fileSize,
-            targetLang: state.settings.targetLang,
-            cueCount: alignedCues.length,
-            duration: payload.duration,
-            complete: true,
-            srtText: srtContent,
-          }).catch(() => {});
-        }
-      }
-      const subMsg = res.srtSaved ? `＋ 自動存檔 ${alignedCues.length} 句 .SRT 字幕` : '';
-      setStatus('ready', `✅ 已存成標準 MP4（${formatBytes(res.job.fileSize)}）${subMsg}`);
-      showToast(
-        `✅ 錄製完成！已存成「${res.job.fileName}」（${formatBytes(res.job.fileSize)}）${subMsg}，點「📂 下載紀錄」可立即重看！`,
-        6500
-      );
-      return res;
-    }
-
-    setStatus('ready', `✅ 已下載錄影檔 ${res.fileName || ''}`);
-    showToast(`✅ 錄製完成！已下載 ${res.fileName}${res.srtSaved ? ' 與 .SRT 字幕檔' : ''}`, 5000);
-    return res;
-  } catch (err) {
-    state.tabRecorder = null;
-    state.recFinalizing = false;
-    updateCaptureRecordUI();
-    setStatus('error', `封裝 MP4 失敗：${err.message}`);
-    showToast(`封裝 MP4 失敗：${err.message}`, 6000);
-    return null;
-  }
+  await startLiveAudioPipeline();
 }
 
 async function startLiveAudioPipeline() {
@@ -3480,13 +3186,6 @@ async function drainVadQueue() {
 
 function stopTabCaptureInternal() {
   state.liveQueue = [];
-  if (state.tabRecorder) {
-    state.tabRecorder.abort();
-    state.tabRecorder = null;
-  }
-  state.recFinalizing = false;
-  state.recCues = [];
-  updateCaptureRecordUI();
   if (state.audioCapture) {
     state.audioCapture.stop();
     state.audioCapture = null;
@@ -3959,480 +3658,6 @@ function renderCloudVaultList() {
 }
 
 // ============================================================================
-// Video Downloader Modal (Local yt-dlp Helper + Direct Browser Download)
-// ============================================================================
-
-function stopDownloadPolling() {
-  if (state.dlPollTimer) {
-    clearInterval(state.dlPollTimer);
-    state.dlPollTimer = null;
-  }
-}
-
-function closeDownloadModal() {
-  dom.downloadModal?.classList.add('hidden');
-  stopDownloadPolling();
-}
-
-async function openDownloadModal(prefillUrl = '') {
-  if (!dom.downloadModal) return;
-  const candidate =
-    String(prefillUrl || '').trim() ||
-    String(dom.videoUrlInput?.value || '').trim() ||
-    String(state.source?.canonicalUrl || state.source?.url || '').trim();
-  if (candidate && dom.dlUrlInput) {
-    dom.dlUrlInput.value = candidate;
-  }
-  updateLocalDlPageLink();
-  dom.downloadModal.classList.remove('hidden');
-  await refreshDownloadHelperStatus();
-  startDownloadPollingIfNeeded();
-}
-
-function buildSyncHashFragment() {
-  const payload = {
-    apiKey: (state.settings.apiKey || '').trim(),
-    cloudSyncUrl: (state.settings.cloudSyncUrl || '').trim(),
-    cloudSyncToken: (state.settings.cloudSyncToken || '').trim(),
-  };
-  if (!payload.apiKey && !payload.cloudSyncUrl) return '';
-  try {
-    const jsonStr = JSON.stringify(payload);
-    const b64 = btoa(unescape(encodeURIComponent(jsonStr)))
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=+$/, '');
-    return `#sync=${b64}`;
-  } catch {
-    return '';
-  }
-}
-
-function updateLocalDlPageLink() {
-  if (!dom.openLocalDlPageLink) return;
-  if (isRunningOnLocalServer()) {
-    dom.openLocalDlPageLink.classList.add('hidden');
-    return;
-  }
-  dom.openLocalDlPageLink.classList.remove('hidden');
-  const u = (dom.dlUrlInput?.value || dom.videoUrlInput?.value || '').trim();
-  const qs = new URLSearchParams();
-  if (u) qs.set('dl', u);
-  if (state.pendingReferer) qs.set('referer', state.pendingReferer);
-  const qStr = qs.toString();
-  const hash = buildSyncHashFragment();
-  dom.openLocalDlPageLink.href = `http://127.0.0.1:8788/${qStr ? `?${qStr}` : ''}${hash}`;
-}
-
-function stopInlineDownloadPolling() {
-  if (state.inlineDlTimer) {
-    clearInterval(state.inlineDlTimer);
-    state.inlineDlTimer = null;
-  }
-  state.activeInlineDlJobId = '';
-}
-
-async function downloadAndAutoPlayUrl(rawInput, { quality = '' } = {}) {
-  const clean = String(rawInput || '').trim();
-  if (!clean) {
-    openDownloadModal('');
-    return;
-  }
-  const url = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
-  const chosenQuality = quality || dom.dlQualitySelect?.value || '720';
-
-  if (!state.dlHelperOnline) {
-    const h = await checkLocalDownloaderHealth(2200);
-    state.dlHelperOnline = h.online;
-    state.dlHelperInfo = h;
-  }
-
-  if (!state.dlHelperOnline) {
-    if (isDirectMediaUrl(url)) {
-      await openDownloadModal(url);
-      handleStartVideoDownload({ preventDefault: () => {} });
-      return;
-    }
-    await openDownloadModal(url);
-    showToast('請先點桌面「影譯字幕下載助手」捷徑，或點「🚀 開啟本機直連版」即可免授權一鍵下載並觀看！', 5000);
-    return;
-  }
-
-  // Helper is online! Download directly in the main player viewport and auto-play on finish!
-  stopInlineDownloadPolling();
-  resetCurrentSession();
-  dom.stageMeta.classList.remove('hidden');
-  dom.toggleTranscriptBtn.classList.remove('hidden');
-  dom.platformBadge.textContent = '高速下載中';
-  dom.videoTitle.textContent = url;
-  dom.stageDownloadOverlay?.classList.remove('hidden');
-  dom.stageDlFallbackRecBtn?.classList.add('hidden');
-  dom.stageDlTitle.textContent = '⬇️ 正在解析並高速下載影片...';
-  dom.stageDlMeta.textContent = '完成後將自動載入播放器，並自動雲端媒合或產生完整字幕（不限檔案大小）';
-  if (dom.stageDlFill) dom.stageDlFill.style.width = '6%';
-  dom.subZh.classList.add('interim');
-  dom.subZh.textContent = '⬇️ 正在將網站影片下載為標準 MP4，完成後立即開始播放與產字幕...';
-  dom.subOrig.textContent = '下載完自動存在「下載\\影譯字幕下載」，不用手動找檔案！';
-  setStatus('working', '⬇️ 正在高速下載網站影片...');
-
-  try {
-    const job = await startLocalHelperDownload({
-      url,
-      quality: chosenQuality,
-      referer: state.pendingReferer || '',
-      title: '',
-    });
-    state.activeInlineDlJobId = job.id;
-
-    const pollOnce = async () => {
-      if (!state.activeInlineDlJobId || state.activeInlineDlJobId !== job.id) return;
-      try {
-        const cur = await fetchLocalDownloadJob(job.id);
-        if (state.activeInlineDlJobId !== job.id) return;
-
-        if (cur.title && cur.title !== url) {
-          dom.videoTitle.textContent = cur.title;
-        }
-        const pct = Math.max(4, Math.min(100, Number(cur.percent) || 0));
-        if (dom.stageDlFill) dom.stageDlFill.style.width = `${pct}%`;
-
-        if (cur.status === 'probing' || cur.status === 'queued') {
-          dom.stageDlTitle.textContent = '🔍 正在解析網站主影片串流...';
-        } else if (cur.status === 'downloading') {
-          dom.stageDlTitle.textContent = `⬇️ 下載中 ${pct.toFixed(1)}%`;
-          const details = [
-            cur.speed || '',
-            cur.eta ? `剩餘 ${cur.eta}` : '',
-            cur.totalBytes > 0 ? `${formatBytes(cur.downloadedBytes)} / ${formatBytes(cur.totalBytes)}` : '',
-          ].filter(Boolean);
-          dom.stageDlMeta.textContent = details.join(' · ') || '高速下載中...';
-          setStatus('working', `⬇️ 下載影片中 ${pct.toFixed(1)}% ${cur.speed || ''}`);
-        } else if (cur.status === 'merging') {
-          dom.stageDlTitle.textContent = '🎬 正在合併為標準 MP4（ffmpeg）...';
-          dom.stageDlMeta.textContent = '馬上就好，合併完成立即自動開播與產字幕！';
-          setStatus('working', '🎬 合併標準 MP4 中...');
-        } else if (cur.status === 'done') {
-          stopInlineDownloadPolling();
-          dom.stageDownloadOverlay?.classList.add('hidden');
-          showToast(`✅ 下載完成（${formatBytes(cur.fileSize)}），正在自動載入播放與比對字幕！`, 4200);
-          await loadLocalDownloadedJob(cur);
-        } else if (cur.status === 'error' || cur.status === 'cancelled') {
-          stopInlineDownloadPolling();
-          dom.stageDlTitle.textContent = cur.status === 'cancelled' ? '已取消下載' : '❌ 無法直接下載此網址';
-          dom.stageDlMeta.textContent = cur.error || '請確認網址是否有效';
-          setStatus('error', cur.status === 'cancelled' ? '已取消下載' : '下載失敗');
-          if (cur.status === 'error') {
-            dom.stageDlFallbackRecBtn?.classList.remove('hidden');
-            dom.subZh.classList.remove('interim');
-            dom.subZh.textContent = '此網站限制直接網址下載 — 點上方「⏺ 改用分頁邊播邊錄」即可邊看中文字幕邊存成 MP4！';
-            dom.subOrig.textContent = '錄製完成的 MP4 會自動存到「下載\\影譯字幕下載」並自動配對字幕';
-            showToast(cur.error || '下載失敗', 6500);
-          } else {
-            dom.subZh.classList.remove('interim');
-            dom.subZh.textContent = '已取消下載';
-            dom.subOrig.textContent = '';
-          }
-        }
-      } catch (err) {
-        stopInlineDownloadPolling();
-        dom.stageDlTitle.textContent = '❌ 與本機下載助手連線中斷';
-        dom.stageDlMeta.textContent = err.message || '請確認本機下載助手視窗仍在執行中';
-        dom.stageDlFallbackRecBtn?.classList.remove('hidden');
-        dom.subZh.classList.remove('interim');
-        dom.subZh.textContent = '與本機下載助手連線中斷，可重開捷徑或改用「⏺ 分頁邊播邊錄」';
-        dom.subOrig.textContent = '';
-        setStatus('error', '與本機下載助手連線中斷');
-      }
-    };
-
-    state.inlineDlTimer = setInterval(pollOnce, 750);
-    pollOnce();
-  } catch (err) {
-    dom.stageDlTitle.textContent = '❌ 無法啟動下載';
-    dom.stageDlMeta.textContent = err.message || '請檢查網址格式';
-    setStatus('error', `啟動下載失敗：${err.message}`);
-  }
-}
-
-async function refreshDownloadHelperStatus() {
-  if (!dom.dlHelperStatePill) return;
-  dom.dlHelperStatePill.textContent = '偵測中...';
-  dom.dlHelperStatePill.classList.remove('connected');
-
-  const health = await checkLocalDownloaderHealth();
-  state.dlHelperOnline = health.online;
-  state.dlHelperInfo = health;
-
-  if (health.online) {
-    dom.dlHelperStatePill.textContent = '🟢 本機高速下載助手已連線';
-    dom.dlHelperStatePill.classList.add('connected');
-    dom.dlHelperBanner?.classList.add('online');
-    dom.dlHelperBannerText.innerHTML =
-      `<strong>✅ 已連線本機下載助手（yt-dlp ${health.ytDlpVersion || ''} ${health.hasFfmpeg ? '＋ ffmpeg' : ''}）</strong>` +
-      `<br />下載的影片會自動存成標準 MP4 到 <code>${health.downloadDir || '下載\\影譯字幕下載'}</code>`;
-    dom.openDlFolderBtn?.classList.remove('hidden');
-    if (dom.dlDirHint && health.downloadDir) {
-      dom.dlDirHint.textContent = `儲存位置：${health.downloadDir}`;
-    }
-    await pollLocalDownloadJobs();
-  } else {
-    dom.dlHelperStatePill.textContent = '⚪ 助手未啟動';
-    dom.dlHelperBanner?.classList.remove('online');
-    dom.dlHelperBannerText.innerHTML =
-      '<strong>本機下載助手尚未連線</strong>：請先雙擊桌面 <code>影譯字幕下載助手</code> 捷徑（會自動開啟本機直連版）。<br />' +
-      '若已開啟視窗，直接點下方 <strong>「🚀 開啟本機直連版（自動帶入設定）」</strong> 即可把 API Key 與雲端設定一次帶過去、免任何瀏覽器授權！';
-    dom.openDlFolderBtn?.classList.add('hidden');
-    renderDownloadJobsList();
-  }
-}
-
-function startDownloadPollingIfNeeded() {
-  stopDownloadPolling();
-  state.dlPollTimer = setInterval(async () => {
-    if (!dom.downloadModal || dom.downloadModal.classList.contains('hidden')) {
-      stopDownloadPolling();
-      return;
-    }
-    if (!state.dlHelperOnline) {
-      // Avoid repeatedly triggering Chrome's Local Network Access prompt while offline
-      return;
-    }
-    await pollLocalDownloadJobs();
-  }, 1100);
-}
-
-async function pollLocalDownloadJobs() {
-  if (!state.dlHelperOnline) return;
-  try {
-    const res = await fetchLocalDownloadJobs();
-    state.dlJobs = Array.isArray(res.jobs) ? res.jobs : [];
-    renderDownloadJobsList();
-  } catch {
-    state.dlHelperOnline = false;
-    await refreshDownloadHelperStatus();
-  }
-}
-
-function renderDownloadJobsList() {
-  if (!dom.dlJobsList) return;
-  const combined = [...state.dlBrowserJobs, ...state.dlJobs];
-  dom.dlJobsList.innerHTML = '';
-
-  if (combined.length === 0) {
-    dom.dlJobsList.innerHTML =
-      '<div class="transcript-empty">貼上影片網址並按「⬇️ 開始下載」即可下載成標準 MP4，下載完就能直接載入觀看並自動產生完整字幕！</div>';
-    return;
-  }
-
-  const frag = document.createDocumentFragment();
-  for (const job of combined) {
-    const card = document.createElement('div');
-    card.className = 'dl-job-card';
-
-    const top = document.createElement('div');
-    top.className = 'dl-job-top';
-    const title = document.createElement('div');
-    title.className = 'dl-job-title';
-    title.textContent = job.fileName || job.title || job.url;
-
-    const statusBadge = document.createElement('span');
-    statusBadge.className = `dl-job-status ${job.status === 'done' ? 'done' : job.status === 'error' || job.status === 'cancelled' ? 'error' : ''}`;
-    const statusMap = {
-      queued: '排隊中',
-      probing: '解析影片中...',
-      downloading: `下載中 ${Number(job.percent || 0).toFixed(1)}%`,
-      merging: '合併 MP4 中...',
-      done: '✅ 已完成',
-      error: '❌ 失敗',
-      cancelled: '已取消',
-    };
-    statusBadge.textContent = statusMap[job.status] || job.status;
-    top.appendChild(title);
-    top.appendChild(statusBadge);
-    card.appendChild(top);
-
-    if (job.status === 'queued' || job.status === 'probing' || job.status === 'downloading' || job.status === 'merging') {
-      const track = document.createElement('div');
-      track.className = 'dl-progress-track';
-      const fill = document.createElement('div');
-      fill.className = 'dl-progress-fill';
-      fill.style.width = `${Math.max(4, Math.min(100, Number(job.percent) || 0))}%`;
-      track.appendChild(fill);
-      card.appendChild(track);
-    }
-
-    const metaRow = document.createElement('div');
-    metaRow.className = 'dl-job-meta-row';
-    const metaText = document.createElement('span');
-    if (job.status === 'error') {
-      metaText.textContent = job.error || '下載失敗';
-    } else if (job.status === 'done') {
-      const parts = [
-        job.fileSize > 0 ? formatBytes(job.fileSize) : '',
-        job.duration > 0 ? `片長 ${formatTime(job.duration)}` : '',
-        job.isBrowserDirect ? '瀏覽器直接下載' : '已存於 下載\\影譯字幕下載',
-      ].filter(Boolean);
-      metaText.textContent = parts.join(' · ');
-    } else {
-      const parts = [
-        job.speed || '',
-        job.eta ? `剩餘 ${job.eta}` : '',
-        job.totalBytes > 0 ? `${formatBytes(job.downloadedBytes)} / ${formatBytes(job.totalBytes)}` : '',
-      ].filter(Boolean);
-      metaText.textContent = parts.join(' · ') || '連線與準備下載串流中...';
-    }
-    metaRow.appendChild(metaText);
-
-    const actions = document.createElement('div');
-    actions.className = 'dl-job-actions';
-
-    if (!job.isBrowserDirect && (job.status === 'queued' || job.status === 'probing' || job.status === 'downloading')) {
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'mini-btn danger-mini';
-      cancelBtn.textContent = '取消';
-      cancelBtn.addEventListener('click', async () => {
-        await cancelLocalHelperDownload(job.id);
-        await pollLocalDownloadJobs();
-      });
-      actions.appendChild(cancelBtn);
-    }
-
-    if (job.status === 'done') {
-      if (job.isBrowserDirect && job.blob) {
-        const loadBtn = document.createElement('button');
-        loadBtn.type = 'button';
-        loadBtn.className = 'mini-btn active-toggle';
-        loadBtn.textContent = '🎬 立即載入觀看＋產字幕';
-        loadBtn.addEventListener('click', () => {
-          const file = new File([job.blob], job.fileName || 'video.mp4', { type: job.blob.type || 'video/mp4' });
-          closeDownloadModal();
-          loadLocalVideoFile(file);
-        });
-        actions.appendChild(loadBtn);
-      } else if (!job.isBrowserDirect) {
-        const loadBtn = document.createElement('button');
-        loadBtn.type = 'button';
-        loadBtn.className = 'mini-btn active-toggle';
-        loadBtn.textContent = '🎬 立即載入觀看＋產字幕';
-        loadBtn.addEventListener('click', async () => {
-          loadBtn.disabled = true;
-          loadBtn.textContent = '載入中...';
-          try {
-            closeDownloadModal();
-            await loadLocalDownloadedJob(job);
-          } catch (err) {
-            showToast(err.message, 4500);
-          } finally {
-            loadBtn.disabled = false;
-            loadBtn.textContent = '🎬 立即載入觀看＋產字幕';
-          }
-        });
-        actions.appendChild(loadBtn);
-
-        const revealBtn = document.createElement('button');
-        revealBtn.type = 'button';
-        revealBtn.className = 'mini-btn';
-        revealBtn.textContent = '📂 開啟資料夾';
-        revealBtn.addEventListener('click', async () => {
-          await revealLocalDownloadedFile(job.id);
-        });
-        actions.appendChild(revealBtn);
-
-        const dlLink = document.createElement('a');
-        dlLink.href = getLocalDownloadFileUrl(job.id);
-        dlLink.download = job.fileName || 'video.mp4';
-        dlLink.className = 'mini-btn';
-        dlLink.textContent = '⬇ 另存';
-        actions.appendChild(dlLink);
-      }
-    }
-
-    metaRow.appendChild(actions);
-    card.appendChild(metaRow);
-    frag.appendChild(card);
-  }
-  dom.dlJobsList.appendChild(frag);
-}
-
-async function handleStartVideoDownload(ev) {
-  ev.preventDefault();
-  const rawUrl = (dom.dlUrlInput?.value || '').trim();
-  if (!rawUrl) {
-    showToast('請先貼上要下載的影片網址');
-    return;
-  }
-  const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-  const quality = dom.dlQualitySelect?.value || '720';
-
-  // Path A: Local high-speed yt-dlp + ffmpeg helper is online -> supports 1,000+ sites!
-  if (state.dlHelperOnline) {
-    dom.startDownloadBtn.disabled = true;
-    try {
-      await startLocalHelperDownload({
-        url,
-        quality,
-        referer: state.pendingReferer || '',
-        title: dom.videoTitle?.textContent && dom.videoTitle.textContent !== '尚未載入影片' ? dom.videoTitle.textContent : '',
-      });
-      showToast('⬇️ 已加入高速下載佇列！完成後可直接載入觀看並自動產字幕');
-      await pollLocalDownloadJobs();
-    } catch (err) {
-      showToast(`啟動下載失敗：${err.message}`, 4500);
-    } finally {
-      dom.startDownloadBtn.disabled = false;
-    }
-    return;
-  }
-
-  // Path B: Helper offline, but direct .mp4/.webm/.m4a URL -> download right inside browser!
-  if (isDirectMediaUrl(url)) {
-    const job = {
-      id: 'br_' + Date.now(),
-      url,
-      title: url,
-      fileName: '',
-      status: 'downloading',
-      percent: 5,
-      downloadedBytes: 0,
-      totalBytes: 0,
-      isBrowserDirect: true,
-      blob: null,
-    };
-    state.dlBrowserJobs.unshift(job);
-    renderDownloadJobsList();
-    try {
-      const res = await downloadDirectUrlInBrowser(url, '', (prog) => {
-        job.downloadedBytes = prog.received;
-        job.totalBytes = prog.total;
-        job.percent = prog.percent;
-        renderDownloadJobsList();
-      });
-      job.status = 'done';
-      job.percent = 100;
-      job.fileName = res.fileName;
-      job.fileSize = res.size || 0;
-      job.blob = res.blob || null;
-      renderDownloadJobsList();
-      showToast(
-        res.openedExternally
-          ? '已透過瀏覽器開始下載檔案，下載完成後拖進畫面即可觀看！'
-          : `✅ 已下載 ${res.fileName}，可點「🎬 立即載入觀看＋產字幕」！`,
-        4500
-      );
-    } catch (err) {
-      job.status = 'error';
-      job.error = err.message || '下載失敗';
-      renderDownloadJobsList();
-    }
-    return;
-  }
-
-  // Path C: General website / YouTube / .m3u8 while local helper isn't running
-  showToast('請先雙擊桌面「影譯字幕下載助手」捷徑啟動下載引擎（啟動後會自動連線！）', 5000);
-}
-
-// ============================================================================
 // Event Binding & Boot
 // ============================================================================
 
@@ -4454,68 +3679,6 @@ function bindEvents() {
 
   dom.tabCaptureBtn.addEventListener('click', () => startTabCapture());
   dom.fallbackCaptureBtn.addEventListener('click', () => startTabCapture());
-  dom.fallbackRecordTabBtn?.addEventListener('click', () =>
-    startTabCapture({
-      autoRecord: true,
-      preferredTitle: deriveTitleFromUrl(state.source?.url || dom.videoUrlInput?.value || ''),
-    })
-  );
-  dom.stageDlFallbackRecBtn?.addEventListener('click', () =>
-    startTabCapture({
-      autoRecord: true,
-      preferredTitle: deriveTitleFromUrl(dom.videoUrlInput?.value || ''),
-    })
-  );
-  dom.captureRecordBtn?.addEventListener('click', async () => {
-    if (state.tabRecorder?.active) {
-      await stopTabRecordingAndSave();
-    } else {
-      await startTabRecording();
-    }
-  });
-  dom.downloadVideoTopBtn?.addEventListener('click', () =>
-    downloadAndAutoPlayUrl(dom.videoUrlInput?.value || '')
-  );
-  dom.openDownloadQueueBtn?.addEventListener('click', () =>
-    openDownloadModal(dom.videoUrlInput?.value || '')
-  );
-  dom.fallbackDownloadBtn?.addEventListener('click', () =>
-    downloadAndAutoPlayUrl(state.source?.url || state.source?.canonicalUrl || dom.videoUrlInput?.value || '')
-  );
-  dom.stageDlOpenQueueBtn?.addEventListener('click', () =>
-    openDownloadModal(dom.videoUrlInput?.value || '')
-  );
-  dom.stageDlCancelBtn?.addEventListener('click', async () => {
-    if (state.activeInlineDlJobId) {
-      const jid = state.activeInlineDlJobId;
-      stopInlineDownloadPolling();
-      await cancelLocalHelperDownload(jid);
-      dom.stageDownloadOverlay?.classList.add('hidden');
-      dom.emptyStage?.classList.remove('hidden');
-      setStatus('idle', '已取消下載');
-      showToast('已取消影片下載');
-    }
-  });
-  dom.closeDownloadModalBtn?.addEventListener('click', closeDownloadModal);
-  dom.doneDownloadModalBtn?.addEventListener('click', closeDownloadModal);
-  dom.recheckDlHelperBtn?.addEventListener('click', refreshDownloadHelperStatus);
-  dom.dlUrlInput?.addEventListener('input', updateLocalDlPageLink);
-  dom.openDlFolderBtn?.addEventListener('click', () => revealLocalDownloadedFile(''));
-  dom.dlForm?.addEventListener('submit', handleStartVideoDownload);
-  dom.copyYtDlpCmdBtn?.addEventListener('click', async () => {
-    const u = (dom.dlUrlInput?.value || dom.videoUrlInput?.value || '').trim();
-    if (!u) {
-      showToast('請先貼上影片網址再複製下載指令');
-      return;
-    }
-    const cmd = buildYtDlpCliCommand(u, dom.dlQualitySelect?.value || '720');
-    try {
-      await navigator.clipboard.writeText(cmd);
-      showToast('📋 已複製 yt-dlp 下載指令！');
-    } catch {
-      showToast('複製失敗');
-    }
-  });
 
   dom.localFileBtn.addEventListener('click', () => dom.localFileInput.click());
   dom.localChangeFileBtn.addEventListener('click', () => dom.localFileInput.click());
@@ -4742,10 +3905,7 @@ function bindEvents() {
     clearVideoCrop();
     showToast('已還原完整分頁畫面');
   });
-  dom.stopCaptureBtn.addEventListener('click', async () => {
-    if (state.tabRecorder?.active) {
-      await stopTabRecordingAndSave();
-    }
+  dom.stopCaptureBtn.addEventListener('click', () => {
     stopTabCaptureInternal();
     setStatus('idle', '已停止分頁擷取');
   });
@@ -5039,11 +4199,10 @@ function bindEvents() {
   });
 
   // Close modal on backdrop click or Escape
-  [dom.settingsModal, dom.bookmarkletModal, dom.cloudVaultModal, dom.downloadModal].filter(Boolean).forEach((backdrop) => {
+  [dom.settingsModal, dom.bookmarkletModal, dom.cloudVaultModal].filter(Boolean).forEach((backdrop) => {
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop) {
-        if (backdrop === dom.downloadModal) closeDownloadModal();
-        else backdrop.classList.add('hidden');
+        backdrop.classList.add('hidden');
       }
     });
   });
@@ -5072,7 +4231,6 @@ function bindEvents() {
       closeSettingsModal();
       closeBookmarkletModal();
       closeCloudVaultModal();
-      closeDownloadModal();
       if (state.cropMode) setCropMode(false);
       return;
     }
@@ -5096,14 +4254,9 @@ function bindEvents() {
 function handleIncomingQueryParams() {
   const params = new URLSearchParams(window.location.search);
   const urlParam = params.get('url');
-  const dlParam = params.get('dl');
   const titleParam = params.get('title') || '';
   const modeParam = params.get('mode') || '';
   const cropParam = params.get('crop') || '';
-  const refererParam = params.get('referer') || '';
-  if (refererParam) {
-    state.pendingReferer = refererParam;
-  }
 
   if (cropParam) {
     const nums = cropParam.split(',').map(Number);
@@ -5115,13 +4268,6 @@ function handleIncomingQueryParams() {
         state.pendingCrop = { x: x1, y: y1, w, h };
       }
     }
-  }
-
-  if (dlParam) {
-    dom.videoUrlInput.value = dlParam;
-    dom.clearUrlBtn.classList.remove('hidden');
-    downloadAndAutoPlayUrl(dlParam);
-    return;
   }
 
   if (urlParam) {
@@ -5175,14 +4321,6 @@ function init() {
   loadSettings();
   applyIncomingSyncHash();
   loadUsage();
-  if (isRunningOnLocalServer()) {
-    state.dlHelperOnline = true;
-    dom.localDirectBadge?.classList.remove('hidden');
-    checkLocalDownloaderHealth(2000).then((h) => {
-      state.dlHelperOnline = h.online;
-      state.dlHelperInfo = h;
-    });
-  }
   bindEvents();
   handleIncomingQueryParams();
 

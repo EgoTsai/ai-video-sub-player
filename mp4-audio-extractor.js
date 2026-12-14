@@ -14,60 +14,6 @@
 
 import { encodeFloat32ToWavBase64 } from './audio-capture.js?v=1.6.0';
 
-/**
- * Wraps an HTTP Range-capable local stream URL (e.g. http://127.0.0.1:8788/api/file/<id>)
- * in a File-compatible interface so Mp4AudioExtractor can extract audio from 5GB+ MP4s
- * with ZERO full-file RAM usage!
- */
-export function createRemoteRangeFile(url, fileSize, fileName = 'video.mp4') {
-  const size = Math.max(0, Number(fileSize) || 0);
-  const lower = String(fileName || '').toLowerCase();
-  const type = lower.endsWith('.m4a')
-    ? 'audio/mp4'
-    : lower.endsWith('.mp3')
-      ? 'audio/mpeg'
-      : lower.endsWith('.mov')
-        ? 'video/quicktime'
-        : lower.endsWith('.webm')
-          ? 'video/webm'
-          : lower.endsWith('.mkv')
-            ? 'video/x-matroska'
-            : 'video/mp4';
-  return {
-    name: fileName || 'video.mp4',
-    size,
-    type,
-    isRemoteRange: true,
-    remoteUrl: url,
-    async arrayBuffer() {
-      if (size > 220 * 1024 * 1024) {
-        throw new Error('檔案超過 220MB，改用零記憶體串流模式');
-      }
-      const resp = await fetch(url, { cache: 'no-store' });
-      if (!resp.ok) {
-        throw new Error(`HTTP read failed (${resp.status})`);
-      }
-      return resp.arrayBuffer();
-    },
-    slice(start, end) {
-      const s = Math.max(0, Math.floor(start));
-      const e = size > 0 ? Math.min(size - 1, Math.max(s, Math.floor(end) - 1)) : Math.max(s, Math.floor(end) - 1);
-      return {
-        async arrayBuffer() {
-          const resp = await fetch(url, {
-            headers: { Range: `bytes=${s}-${e}` },
-            cache: 'no-store',
-          });
-          if (!resp.ok && resp.status !== 206) {
-            throw new Error(`HTTP Range read failed (${resp.status})`);
-          }
-          return resp.arrayBuffer();
-        },
-      };
-    },
-  };
-}
-
 const CHUNK_WAV_RATE = 12000;
 
 const AAC_SAMPLE_RATES = [
