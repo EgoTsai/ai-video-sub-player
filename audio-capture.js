@@ -514,6 +514,7 @@ export class LocalLookAheadScout {
     this.tailOverlapMediaSec = 0;
     this.isSeeking = false;
     this.emittedUntilSec = 0;
+    this.lastCatchupJumpMs = 0;
     this.monitorTimer = null;
   }
 
@@ -540,8 +541,9 @@ export class LocalLookAheadScout {
     video.muted = false; // MUST stay false so MediaElementAudioSourceNode gets real PCM; silence is handled by GainNode(0)
     video.volume = 1;
     video.preservesPitch = true;
+    // Keep technically inside viewport (at 2x2px near-invisible) so Chrome never throttles hidden <video> decoding
     video.style.cssText =
-      'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+      'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;z-index:-1;';
     document.body.appendChild(video);
     this.video = video;
 
@@ -614,7 +616,7 @@ export class LocalLookAheadScout {
         // ignore
       }
     }
-    if (!this.userPaused && !this.leadPaused && this.video.paused && !this.video.ended) {
+    if (!this.userPaused && !this.leadPaused && !this.isSeeking && this.video.paused && !this.video.ended) {
       try {
         this.video.playbackRate = this._computeScoutRate();
         await this.video.play();
@@ -653,11 +655,15 @@ export class LocalLookAheadScout {
 
   async jumpTo(targetMediaSec) {
     if (!this.running || !this.video) return;
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
     const target = Math.max(0, Number(targetMediaSec) || 0);
     this.mainCurrentTime = target;
     this.emittedUntilSec = target;
     this.needsFirstShortSlice = true;
     this.leadPaused = false;
+    this.lastCatchupJumpMs = Date.now();
     this._clearCurrentSlice(true);
     await this._seekAndPlay(target);
   }
@@ -722,6 +728,13 @@ export class LocalLookAheadScout {
     if (!this.running || !this.video || this.userPaused || this.isSeeking) return;
     const scoutTime = Number(this.video.currentTime) || 0;
     const leadSec = scoutTime - this.mainCurrentTime;
+
+    // Auto-catch-up if scout ever falls >3.5s behind main player (e.g. decode stall, fast scrub, or clear cache)
+    if (leadSec < -3.5 && !this.video.ended && Date.now() - this.lastCatchupJumpMs > 3500) {
+      this.lastCatchupJumpMs = Date.now();
+      this.jumpTo(this.mainCurrentTime + 0.5).catch(() => {});
+      return;
+    }
 
     if (!this.leadPaused && leadSec >= this.maxLeadSec) {
       this._flushSlice(true);

@@ -19,7 +19,7 @@ import {
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=1.3.0';
+} from './audio-capture.js?v=1.3.1';
 import { VideoLiveTranslator } from './live-ws.js?v=1.3.0';
 
 // ============================================================================
@@ -89,6 +89,7 @@ const state = {
   duration: 0,
   cues: [], // sorted [{ start, end, original, translation }]
   activeCueIndex: -1,
+  activeSubRenderKey: '',
   subtitleOffsetSec: 0,
   detectedLang: '',
 
@@ -108,6 +109,7 @@ const state = {
   lookAheadScout: null,
   lookAheadQueue: [],
   lookAheadInFlight: 0,
+  lookAheadEpoch: 0,
   lookAheadCoveredRanges: [], // sorted merged [{ start, end }]
   lookAheadScoutSec: 0,
   lookAheadLeadPaused: false,
@@ -116,6 +118,7 @@ const state = {
   segments: [], // [{ index, start, end, status: 'pending'|'active'|'done'|'error' }]
   pretransPaused: false,
   pretransRunning: false,
+  pretransRunId: 0,
   pretransAborts: new Set(),
   sessionToken: 0,
   lastTranslatedContext: '',
@@ -601,6 +604,7 @@ function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
   }
 
   state.cues = deduped;
+  state.activeSubRenderKey = '';
   if (newCues.length > 0) {
     state.lastTranslatedContext = newCues
       .slice(-2)
@@ -888,36 +892,65 @@ function syncSubtitleLoop() {
     updateLocalBufferBadge();
   }
 
+  // Build a deterministic render key so bottom subtitles ALWAYS update whenever cue, coverage, or status changes
+  let renderKey = '';
+  let nextZh = null;
+  let nextOrig = null;
+  let nextInterim = false;
+
+  if (idx !== -1) {
+    const cue = state.cues[idx];
+    renderKey = `cue:${idx}:${cue.start}:${cue.translation}`;
+    nextZh = cue.translation;
+    nextOrig = cue.original;
+    nextInterim = false;
+  } else if (isLocalScout) {
+    if (isTimeCoveredByLookAhead(adjusted)) {
+      renderKey = 'scout:covered';
+      nextZh = '';
+      nextOrig = '';
+      nextInterim = false;
+    } else if (state.localRealtimeEnabled) {
+      const bucket = Math.floor(nowSec / 3);
+      renderKey = `scout:buffering:${bucket}`;
+      nextZh = `⏳ 超前分身正在預譯 ${formatTime(nowSec)} 附近語音，數秒後即 0 延遲同步...`;
+      nextOrig = '（可稍微暫停 5 秒讓前段先緩衝，或繼續播放自動追上）';
+      nextInterim = true;
+    } else {
+      renderKey = 'scout:paused';
+      nextZh = '';
+      nextOrig = '';
+      nextInterim = false;
+    }
+  } else if (!isLocalRealtime) {
+    const curSeg = getSegmentAtTime(nowSec);
+    if (curSeg && curSeg.status === 'active') {
+      renderKey = `seg:active:${curSeg.index}`;
+      nextZh = `⏳ AI 正在翻譯此段語音（${formatTime(curSeg.start)}–${formatTime(curSeg.end)}）...`;
+      nextOrig = '完成後字幕將自動同步顯示';
+      nextInterim = true;
+    } else if (curSeg && curSeg.status === 'done') {
+      renderKey = 'seg:done';
+      nextZh = '';
+      nextOrig = '';
+      nextInterim = false;
+    } else if (curSeg && curSeg.status === 'pending' && !state.pretransPaused && state.settings.apiKey) {
+      renderKey = `seg:pending:${curSeg.index}`;
+      nextZh = `⏳ 正在排程翻譯此段語音（${formatTime(curSeg.start)}–${formatTime(curSeg.end)}）...`;
+      nextOrig = '完成後字幕將自動同步顯示';
+      nextInterim = true;
+    }
+  }
+
+  if (renderKey && renderKey !== state.activeSubRenderKey) {
+    state.activeSubRenderKey = renderKey;
+    dom.subZh.classList.toggle('interim', nextInterim);
+    dom.subZh.textContent = nextZh;
+    dom.subOrig.textContent = nextOrig;
+  }
+
   if (idx !== state.activeCueIndex) {
     state.activeCueIndex = idx;
-    if (idx !== -1) {
-      const cue = state.cues[idx];
-      dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = cue.translation;
-      dom.subOrig.textContent = cue.original;
-    } else if (isLocalScout) {
-      if (isTimeCoveredByLookAhead(adjusted)) {
-        dom.subZh.classList.remove('interim');
-        dom.subZh.textContent = '';
-        dom.subOrig.textContent = '';
-      } else if (state.localRealtimeEnabled) {
-        dom.subZh.classList.add('interim');
-        dom.subZh.textContent = `⏳ 超前分身正在預譯 ${formatTime(nowSec)} 附近語音，數秒後即 0 延遲同步...`;
-        dom.subOrig.textContent = '（可稍微暫停 5 秒讓前段先緩衝，或繼續播放自動追上）';
-      }
-    } else if (!isLocalRealtime) {
-      const curSeg = getSegmentAtTime(nowSec);
-      if (curSeg && curSeg.status === 'active') {
-        dom.subZh.classList.add('interim');
-        dom.subZh.textContent = `⏳ AI 正在翻譯此段語音（${formatTime(curSeg.start)}–${formatTime(curSeg.end)}）...`;
-        dom.subOrig.textContent = '完成後字幕將自動同步顯示';
-      } else if (curSeg && curSeg.status === 'done') {
-        dom.subZh.classList.remove('interim');
-        dom.subZh.textContent = '';
-        dom.subOrig.textContent = '';
-      }
-    }
-
     // Highlight active item in sidebar without rebuilding DOM
     const prevEl = dom.transcriptList.querySelector('.cue-item.active');
     if (prevEl) prevEl.classList.remove('active');
@@ -1088,6 +1121,7 @@ async function runPreTranslationLoop(token) {
   }
 
   state.pretransRunning = true;
+  const myRunId = ++state.pretransRunId;
   dom.pretransPauseBtn.classList.remove('hidden');
   dom.retransChunkBtn.classList.remove('hidden');
 
@@ -1103,7 +1137,12 @@ async function runPreTranslationLoop(token) {
   let stopReasonFatal = false;
 
   const worker = async () => {
-    while (token === state.sessionToken && !state.pretransPaused && !stopReasonFatal) {
+    while (
+      token === state.sessionToken &&
+      myRunId === state.pretransRunId &&
+      !state.pretransPaused &&
+      !stopReasonFatal
+    ) {
       const playhead = getCurrentPlayerTime();
       const nextIdx = pickNextSegmentToTranslate(playhead);
       if (nextIdx === -1) break;
@@ -1158,7 +1197,7 @@ async function runPreTranslationLoop(token) {
           break;
         }
 
-        if (token !== state.sessionToken) break;
+        if (token !== state.sessionToken || myRunId !== state.pretransRunId) break;
 
         if (result.endOfVideo) {
           state.segments = state.segments.slice(0, nextIdx);
@@ -1180,13 +1219,14 @@ async function runPreTranslationLoop(token) {
 
         // Immediately refresh current subtitle display
         state.activeCueIndex = -1;
+        state.activeSubRenderKey = '';
         syncSubtitleLoop();
       } catch (err) {
-        if (err.name === 'AbortError' || token !== state.sessionToken) {
-          if (state.segments[nextIdx] && state.segments[nextIdx].status === 'active') {
+        if (err.name === 'AbortError' || token !== state.sessionToken || myRunId !== state.pretransRunId) {
+          if (myRunId === state.pretransRunId && state.segments[nextIdx] && state.segments[nextIdx].status === 'active') {
             state.segments[nextIdx].status = 'pending';
           }
-          renderSegmentTrack();
+          if (myRunId === state.pretransRunId) renderSegmentTrack();
           break;
         }
         if (state.segments[nextIdx]) {
@@ -1219,7 +1259,7 @@ async function runPreTranslationLoop(token) {
     }
     await Promise.all(workers);
 
-    if (token === state.sessionToken && !state.pretransPaused && !stopReasonFatal) {
+    if (token === state.sessionToken && myRunId === state.pretransRunId && !state.pretransPaused && !stopReasonFatal) {
       const allDone = state.segments.length > 0 && state.segments.every((s) => s.status === 'done');
       if (allDone) {
         dom.pretransStatusText.textContent = '✅ 全片雙語字幕預譯完成！0 延遲精準同步，點擊時間軸即跳轉';
@@ -1232,7 +1272,9 @@ async function runPreTranslationLoop(token) {
       updateLocalBufferBadge();
     }
   } finally {
-    state.pretransRunning = false;
+    if (state.pretransRunId === myRunId) {
+      state.pretransRunning = false;
+    }
   }
 }
 
@@ -1312,6 +1354,8 @@ function resetCurrentSession() {
   state.cues = [];
   state.segments = [];
   state.activeCueIndex = -1;
+  state.activeSubRenderKey = '';
+  state.lookAheadEpoch += 1;
   state.duration = 0;
   state.cacheKey = '';
   state.detectedLang = '';
@@ -1605,8 +1649,8 @@ function handleLookAheadSeek(targetSec) {
   const target = Math.max(0, Number(targetSec) || 0);
   const coveredUntil = getCoveredContiguousUntil(target);
   const leadFromTarget = coveredUntil - target;
-  // If user jumped to an untranslated region OR further ahead than scout is currently scanning, re-aim scout immediately!
-  const scoutNear = state.lookAheadScoutSec >= target - 1 && state.lookAheadScoutSec <= target + 55;
+  // If user jumped to an untranslated region and scout isn't already scanning right here, re-aim scout immediately!
+  const scoutNear = state.lookAheadScoutSec >= target - 1 && state.lookAheadScoutSec <= target + 12;
   if (leadFromTarget < 12 && !scoutNear) {
     state.lookAheadQueue = [];
     state.lookAheadScout.jumpTo(target).catch(() => {});
@@ -1706,6 +1750,7 @@ async function drainLookAheadQueue(token) {
   if (state.lookAheadInFlight >= MAX_PRETRANS_CONCURRENCY || state.lookAheadQueue.length === 0) return;
 
   const slice = state.lookAheadQueue.shift();
+  const myEpoch = state.lookAheadEpoch;
   state.lookAheadInFlight += 1;
 
   try {
@@ -1721,11 +1766,12 @@ async function drainLookAheadQueue(token) {
       glossary: state.settings.glossary,
       previousContext: state.lastTranslatedContext,
     });
-    if (token !== state.sessionToken || state.mode !== 'local') return;
+    if (token !== state.sessionToken || myEpoch !== state.lookAheadEpoch || state.mode !== 'local') return;
     if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
     mergeCuesIntoState(res.cues, slice.mediaStartSec, slice.mediaEndSec);
     addCoveredRange(slice.mediaStartSec, slice.mediaEndSec);
     state.activeCueIndex = -1;
+    state.activeSubRenderKey = '';
     syncSubtitleLoop();
     updateLocalBufferBadge();
   } catch (err) {
@@ -2846,6 +2892,7 @@ function bindEvents() {
     const sign = state.subtitleOffsetSec > 0 ? '+' : '';
     dom.offsetResetBtn.textContent = `${sign}${state.subtitleOffsetSec.toFixed(1)}s`;
     state.activeCueIndex = -1;
+    state.activeSubRenderKey = '';
     syncSubtitleLoop();
   };
   dom.offsetMinusBtn.addEventListener('click', () => updateOffset(-0.5));
@@ -2900,15 +2947,60 @@ function bindEvents() {
     if (state.cacheKey) {
       localStorage.removeItem(STORAGE_KEYS.cachePrefix + state.cacheKey);
     }
+
+    // Invalidate any in-flight look-ahead / pre-translation responses from before clearing
+    state.lookAheadEpoch += 1;
     state.cues = [];
     state.lookAheadCoveredRanges = [];
-    state.segments.forEach((s) => (s.status = 'pending'));
-    renderSegmentTrack();
+    state.lookAheadQueue = [];
+    state.lastTranslatedContext = '';
+    state.activeCueIndex = -1;
+    state.activeSubRenderKey = '';
+
+    const curTime = getCurrentPlayerTime();
+    let restarted = false;
+
+    if (state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+      if (state.lookAheadScout && state.localRealtimeEnabled) {
+        state.lookAheadScout.jumpTo(curTime).catch(() => {});
+        restarted = true;
+      } else if (state.localRealtimeEnabled && state.settings.apiKey) {
+        startLocalScoutPipeline(curTime);
+        restarted = true;
+      }
+    } else if (state.segments.length > 0) {
+      state.pretransRunId += 1;
+      abortAllPretransControllers();
+      state.pretransRunning = false;
+      state.segments.forEach((s) => (s.status = 'pending'));
+      renderSegmentTrack();
+      if (!state.pretransPaused && state.settings.apiKey) {
+        runPreTranslationLoop(state.sessionToken);
+        restarted = true;
+      }
+    } else if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
+      state.liveQueue = [];
+      state.audioCapture?.clearBuffers();
+      state.liveClient?.sendAudioStreamEnd();
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = '';
+      dom.subOrig.textContent = '';
+    } else if (state.mode === 'capture') {
+      state.liveQueue = [];
+      state.audioCapture?.clearBuffers();
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = '';
+      dom.subOrig.textContent = '';
+    } else {
+      dom.subZh.classList.remove('interim');
+      dom.subZh.textContent = '已清除此影片字幕快取';
+      dom.subOrig.textContent = '';
+    }
+
     renderTranscriptList();
     updateLocalBufferBadge();
-    dom.subZh.textContent = '已清除此影片字幕快取';
-    dom.subOrig.textContent = '';
-    showToast('已清除目前影片快取');
+    syncSubtitleLoop();
+    showToast(restarted ? '已清除字幕快取，正在從目前播放位置重新翻譯...' : '已清除目前影片快取');
   });
 
   // Modals
