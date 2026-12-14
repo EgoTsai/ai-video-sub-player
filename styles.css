@@ -1782,6 +1782,163 @@ button {
   margin-top: 4px;
 }
 
+/* v1.5 Video Downloader Modal & Button */
+.download-video-btn {
+  border-color: rgba(16, 185, 129, 0.42);
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.download-video-btn:hover {
+  border-color: rgba(52, 211, 153, 0.72);
+  background: rgba(16, 185, 129, 0.2);
+}
+
+.dl-helper-banner {
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.dl-helper-banner.online {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+  color: #d1fae5;
+}
+
+.dl-helper-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dl-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dl-form-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.dl-quality-select {
+  flex: 1;
+  min-width: 220px;
+}
+
+.dl-jobs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-jobs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.dl-jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 170px;
+  max-height: 44vh;
+  overflow-y: auto;
+}
+
+.dl-job-card {
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dl-job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dl-job-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+  flex: 1;
+}
+
+.dl-job-status {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+
+.dl-job-status.done {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+.dl-job-status.error,
+.dl-job-status.cancelled {
+  background: rgba(244, 63, 94, 0.18);
+  color: #fda4af;
+}
+
+.dl-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.dl-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #14b8a6, #38bdf8);
+  transition: width 0.25s ease;
+}
+
+.dl-job-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.dl-job-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 /* Toast */
 .toast {
   position: fixed;
