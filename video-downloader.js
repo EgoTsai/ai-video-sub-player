@@ -11,8 +11,28 @@
  *    and even merges CORS-open .m3u8 HLS playlists into a local .ts video file.
  */
 
-export const LOCAL_HELPER_BASE = 'http://127.0.0.1:8788';
-export const ONE_CLICK_LOAD_MAX_BYTES = 350 * 1024 * 1024; // 350MB direct browser Blob load cap
+export const LOCAL_HELPER_BASE =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+  window.location.port === '8788'
+    ? window.location.origin
+    : 'http://127.0.0.1:8788';
+export const ONE_CLICK_LOAD_MAX_BYTES = 350 * 1024 * 1024; // fallback cap only when not using Range streaming
+
+export function isRunningOnLocalServer() {
+  return (
+    typeof window !== 'undefined' &&
+    (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+    window.location.port === '8788'
+  );
+}
+
+export async function fetchLocalDownloadJob(jobId) {
+  const resp = await fetch(`${LOCAL_HELPER_BASE}/api/job/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+  const data = await resp.json();
+  if (!resp.ok || !data?.ok) throw new Error(data?.error || '無法讀取下載狀態');
+  return data.job;
+}
 
 export function formatBytes(bytes) {
   const n = Number(bytes) || 0;

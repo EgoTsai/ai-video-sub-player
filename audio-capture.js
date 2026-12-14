@@ -539,6 +539,9 @@ export class LocalLookAheadScout {
     this.leadPaused = false;
 
     const video = document.createElement('video');
+    if (/^https?:\/\//i.test(String(objectUrl || ''))) {
+      video.crossOrigin = 'anonymous';
+    }
     video.src = objectUrl;
     video.preload = 'auto';
     video.playsInline = true;

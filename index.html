@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.5.0" />
+  <link rel="stylesheet" href="./styles.css?v=1.6.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,8 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.5.1</span>
+            <span class="version-tag">v1.6</span>
+            <span class="local-mode-tag hidden" id="localDirectBadge" title="本機直連模式：內建 yt-dlp＋ffmpeg 高速下載，免開分頁、免跨網域授權">⚡ 本機直連版</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -100,8 +101,11 @@
         <button type="submit" class="primary-btn" id="loadUrlBtn">
           <span>載入並翻譯</span>
         </button>
-        <button type="button" class="secondary-btn download-video-btn" id="downloadVideoTopBtn" title="把網址影片直接下載成 MP4 到電腦再觀看（免開分頁擷取，搭配自動產生與雲端媒合字幕）">
-          <span>⬇️ 下載影片</span>
+        <button type="button" class="secondary-btn download-video-btn" id="downloadVideoTopBtn" title="一鍵把網址影片下載成 MP4 並自動播放＋自動產生／媒合字幕（不限檔案大小・免開分頁）">
+          <span>⬇️ 下載並觀看</span>
+        </button>
+        <button type="button" class="icon-btn mini-dl-queue-btn" id="openDownloadQueueBtn" title="檢視已下載影片清單與切換下載畫質">
+          <span>📂 下載紀錄</span>
         </button>
       </form>
 
@@ -277,6 +281,22 @@
               <div id="cropOverlay" class="crop-overlay hidden">
                 <div class="crop-hint">請在畫面上拖曳框選「主要影片區域」（放開滑鼠即自動放大鎖定）</div>
                 <div id="cropSelectionBox" class="crop-selection-box hidden"></div>
+              </div>
+            </div>
+
+            <!-- Inline Stage Download Progress Overlay (1-click Download & Auto-Play!) -->
+            <div id="stageDownloadOverlay" class="webpage-fallback hidden">
+              <div class="fallback-card stage-dl-card">
+                <div class="fallback-icon">⬇️</div>
+                <h3 id="stageDlTitle">正在高速下載影片...</h3>
+                <p id="stageDlMeta">連線解析串流中，完成後將自動載入播放並自動比對／產生完整字幕！</p>
+                <div class="dl-progress-track stage-dl-track">
+                  <div class="dl-progress-fill" id="stageDlFill" style="width: 6%"></div>
+                </div>
+                <div class="fallback-actions">
+                  <button type="button" class="secondary-btn" id="stageDlOpenQueueBtn">📂 畫質／下載清單</button>
+                  <button type="button" class="secondary-btn danger-mini" id="stageDlCancelBtn">✕ 取消下載</button>
+                </div>
               </div>
             </div>
 
@@ -616,8 +636,8 @@
           <div id="dlHelperBannerText">正在檢查本機高速下載助手（127.0.0.1:8788）...</div>
           <div class="dl-helper-actions">
             <button type="button" class="mini-btn" id="recheckDlHelperBtn">↻ 重新偵測助手</button>
-            <a href="http://127.0.0.1:8788/" target="_blank" rel="noopener noreferrer" class="mini-btn" id="openLocalDlPageLink" title="直接開啟本機下載助手頁面（完全不受 Chrome 本機網路權限限制）">
-              ↗ 開啟本機下載頁
+            <a href="http://127.0.0.1:8788/" target="_blank" rel="noopener noreferrer" class="mini-btn active-toggle" id="openLocalDlPageLink" title="直接開啟本機直連完整版（自動帶入你的 API Key 與雲端字幕庫設定，完全免授權！）">
+              🚀 開啟本機直連版（自動帶入設定）
             </a>
             <button type="button" class="mini-btn hidden" id="openDlFolderBtn">📂 開啟下載資料夾</button>
             <button type="button" class="mini-btn" id="copyYtDlpCmdBtn" title="若在沒開助手的電腦，可複製 yt-dlp 指令自行下載">📋 複製下載指令</button>
@@ -666,6 +686,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.5.1"></script>
+  <script type="module" src="./app.js?v=1.6.0"></script>
 </body>
 </html>
