@@ -1,33 +1,35 @@
 /**
- * app.js — Main Controller for 影譯字幕 (AI Video Sub Player)
+ * app.js — Main Controller for 影譯字幕 v2.0
+ *
+ * Clean, zero-live-streaming architecture focused on 5 core workflows:
+ *  1. 讀取影音檔（本機 MP4/MKV/WEBM/MOV/MP3/M4A/WAV，0 延遲背景產生完整字幕）
+ *  2. 讀取影片網址（▶ 載入並播放 / ✨ 僅產生字幕存雲端・免播放）
+ *  3. 匯出 / 匯入字幕檔（.SRT / .VTT / .ASS，外文字幕自動翻譯成台灣繁體中文）
+ *  4. 自動上傳字幕檔至 Google Drive 雲端字幕庫（附防漏單排隊機制）
+ *  5. 自動媒合影片與對應字幕（下次播放免手動上傳下載、自動套用雲端字幕）
  */
 
-import { parseVideoSource, buildLargestVideoBookmarklet } from './url-parser.js?v=1.5.0';
+import { parseVideoSource } from './url-parser.js?v=1.5.0';
 import {
   USD_TO_TWD,
   TARGET_LANGUAGES,
   normalizeChineseTargetLang,
-  needsChineseTranslation,
   cuesNeedChineseTranslation,
   calculateUsageCostUsd,
   setUsageObserver,
   translateYouTubeSegment,
   translateAudioSegmentWithTimestamps,
-  translateLiveAudioUtteranceStream,
-  translateTextToChineseFast,
+  translateDirectMediaUrl,
   translateCuesBatchToChinese,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=1.9.2';
+} from './gemini-client.js?v=2.0.0';
 import {
-  StreamAudioCapture,
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
 } from './audio-capture.js?v=1.10.0';
-import { VideoLiveTranslator } from './live-ws.js?v=1.9.2';
 import {
-  formatSrtTimestamp,
   parseSubtitleFile,
   serializeCuesToSrt,
   computeLocalFileFingerprint,
@@ -48,8 +50,6 @@ import {
   generateRandomCloudToken,
   buildGasVaultScriptTemplate,
 } from './cloud-sync.js?v=1.4.0';
-import { FloatingSubtitlePiP, isDocumentPiPSupported } from './pip-subtitle.js?v=1.10.0';
-import { SyncDelayBuffer, isSyncDelayBufferSupported } from './sync-delay-buffer.js?v=1.10.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -86,8 +86,6 @@ const LANG_LABEL_MAP = {
 const DEFAULT_SETTINGS = {
   apiKey: '',
   model: 'gemini-3.5-flash-lite',
-  liveModel: 'gemini-3.8-live',
-  liveEngine: 'vad', // 'vad' | 'live'
   targetLang: 'zh-TW',
   chunkSec: 45,
   chunkSecMigratedV13: true,
@@ -101,12 +99,11 @@ const DEFAULT_SETTINGS = {
   fontSizeIndex: 1, // 'md'
   playbackRate: 1,
   transcriptCollapsed: false,
-  syncTheaterEnabled: true, // Default ON: 3s broadcast A/V buffer -> TRUE 0.0s lip-sync for ANY URL!
-  syncDelaySec: 3, // User-adjustable 2 / 3 / 4 / 5 sec
 };
 
 const MAX_PRETRANS_CONCURRENCY = 3;
-const LOCAL_MEMORY_DECODE_AUTO_CAP = 120 * 1024 * 1024; // <=120MB non-MP4 uses memory decode; MP4 uses zero-RAM Mp4AudioExtractor!
+const LOCAL_MEMORY_DECODE_AUTO_CAP = 120 * 1024 * 1024; // <=120MB non-MP4 uses memory decode; MP4 uses zero-RAM Mp4AudioExtractor
+const MAX_AUTO_EXTEND_SEGMENTS = 240; // ~3 hours safety cap when YouTube duration is unknown
 
 // ============================================================================
 // App State
@@ -117,12 +114,13 @@ const state = {
   usage: { monthKey: '', calls: 0, usd: 0 },
 
   // Active video session
-  mode: 'empty', // 'empty' | 'youtube' | 'local' | 'direct' | 'hls' | 'embed' | 'capture' | 'webpage'
+  mode: 'empty', // 'empty' | 'youtube' | 'local' | 'direct' | 'hls' | 'embed' | 'webpage'
+  headlessMode: false, // TRUE when generating URL subtitles WITHOUT playing the video!
   source: null,
   cacheKey: '',
   mediaIdentity: null, // { mediaKey, fingerprint, videoId, canonicalUrl, fileName, fileSize, targetLang }
-  subtitleSource: 'none', // 'none' | 'imported' | 'cloud-complete' | 'local-complete' | 'ai-generating' | 'ai-live'
-  importedSubtitleLock: false, // TRUE once full/imported subtitle is loaded -> disables all realtime AI generation!
+  subtitleSource: 'none', // 'none' | 'imported' | 'cloud-complete' | 'local-complete' | 'ai-generating'
+  importedSubtitleLock: false, // TRUE once full/imported subtitle is loaded -> skips AI generation!
   pendingImportedSub: null, // Holds .srt cues imported before a video/URL is loaded
   fullSubGenActive: false,
   duration: 0,
@@ -132,28 +130,29 @@ const state = {
   subtitleOffsetSec: 0,
   detectedLang: '',
 
-  // Players
+  // Players & Extractors
   ytPlayer: null,
   ytReady: false,
+  ytMountedForVideoId: '',
   hlsInstance: null,
   localObjectUrl: '',
   localFile: null,
-  localTranslateMode: 'lookahead', // 'lookahead' | 'realtime' | 'pretranslate'
   localLookAheadEngine: 'none', // 'none' | 'mp4' | 'memory' | 'scout'
   localRealtimeEnabled: true,
   localIsAudioOnly: false,
   decodedLocalAudio: null,
   mp4Extractor: null,
 
-  // Cloud Subtitle Vault
+  // Cloud Subtitle Vault (with queued completion guarantee!)
   cloudVaultItems: [],
   cloudFolderUrl: 'https://drive.google.com/drive/folders/1fB8QoQC3W7ux4lAdXpdmINdXuNIE3G7a',
   cloudSyncedCueCount: 0,
   cloudSyncInFlight: false,
+  pendingCloudSync: null, // { complete, silent } queued if a sync completes while another upload is in flight
   scoutSlicesSinceCloudSync: 0,
   segsSinceCloudSync: 0,
 
-  // Look-Ahead Scout (for unlimited-size local video/audio 0s sync)
+  // Look-Ahead Scout (fallback for >120MB non-MP4 local files)
   lookAheadScout: null,
   lookAheadQueue: [],
   lookAheadInFlight: 0,
@@ -162,7 +161,7 @@ const state = {
   lookAheadScoutSec: 0,
   lookAheadLeadPaused: false,
 
-  // Background pre-translation queue (concurrent 2-worker pool)
+  // Background pre-translation queue (concurrent 3-worker pool)
   segments: [], // [{ index, start, end, status: 'pending'|'active'|'done'|'error' }]
   pretransPaused: false,
   pretransRunning: false,
@@ -170,40 +169,6 @@ const state = {
   pretransAborts: new Set(),
   sessionToken: 0,
   lastTranslatedContext: '',
-
-  // Tab Capture & Live translation
-  captureStream: null,
-  audioCapture: null,
-  liveClient: null,
-  syncDelayBuffer: null,
-  syncTheaterActive: false,
-  syncBufferReady: false,
-  syncBufferSec: 0,
-  syncBufferEpoch: 0,
-  captureAudioSuppressed: false,
-  syncVolume: 1.0,
-  syncMuted: false,
-  livePendingSpeechStreamSec: null,
-  livePendingSpeechPerfMs: 0,
-  liveTurnStartStreamSec: null,
-  liveBufferedInterim: null,
-  lastLeadMarginSec: null,
-  captureStartMs: 0,
-  capturePaused: false,
-  captureSourceUrl: '',
-  liveCuesSinceCloudSync: 0,
-  liveInFlight: 0,
-  liveQueue: [],
-  liveStreamSeq: 0,
-  liveLatestDisplayedSeq: 0,
-  pendingCrop: null, // { x, y, w, h } normalized 0..1
-  activeCrop: null,
-  cropMode: false,
-
-  // Status mirror for Floating PiP Subtitle Bar
-  lastStatusKind: 'idle',
-  lastStatusText: '待命中',
-  liveClearTimer: null,
 
   // Sync timer
   syncTimer: null,
@@ -224,14 +189,13 @@ const dom = {
   cloudVaultBtnLabel: $('cloudVaultBtnLabel'),
   topTranscriptToggleBtn: $('topTranscriptToggleBtn'),
   topTranscriptToggleLabel: $('topTranscriptToggleLabel'),
-  bookmarkletBtn: $('bookmarkletBtn'),
   settingsBtn: $('settingsBtn'),
 
   urlForm: $('urlForm'),
   videoUrlInput: $('videoUrlInput'),
   clearUrlBtn: $('clearUrlBtn'),
   loadUrlBtn: $('loadUrlBtn'),
-  tabCaptureBtn: $('tabCaptureBtn'),
+  generateUrlSubBtn: $('generateUrlSubBtn'),
   localFileBtn: $('localFileBtn'),
   importSubTopBtn: $('importSubTopBtn'),
   localFileInput: $('localFileInput'),
@@ -250,29 +214,32 @@ const dom = {
   cloudSyncNowBtn: $('cloudSyncNowBtn'),
   toggleTranscriptBtn: $('toggleTranscriptBtn'),
 
-  captureToolbar: $('captureToolbar'),
-  audioMeterFill: $('audioMeterFill'),
-  captureSyncModeBtn: $('captureSyncModeBtn'),
-  captureDelaySelect: $('captureDelaySelect'),
-  liveEngineSelect: $('liveEngineSelect'),
-  openPipFromCaptureBtn: $('openPipFromCaptureBtn'),
-  capturePauseBtn: $('capturePauseBtn'),
-  cropToggleBtn: $('cropToggleBtn'),
-  resetCropBtn: $('resetCropBtn'),
-  stopCaptureBtn: $('stopCaptureBtn'),
-
   localMediaToolbar: $('localMediaToolbar'),
   localLiveDot: $('localLiveDot'),
   localModeLabel: $('localModeLabel'),
   localBufferBadge: $('localBufferBadge'),
-  localAudioMeterFill: $('localAudioMeterFill'),
-  localTranslateModeSelect: $('localTranslateModeSelect'),
-  localLiveEngineSelect: $('localLiveEngineSelect'),
   localRealtimeToggleBtn: $('localRealtimeToggleBtn'),
   localChangeFileBtn: $('localChangeFileBtn'),
 
   videoViewport: $('videoViewport'),
   emptyStage: $('emptyStage'),
+  headlessSubStage: $('headlessSubStage'),
+  headlessBackdrop: $('headlessBackdrop'),
+  headlessModePill: $('headlessModePill'),
+  headlessCloudPill: $('headlessCloudPill'),
+  headlessThumbImg: $('headlessThumbImg'),
+  headlessThumbFallback: $('headlessThumbFallback'),
+  headlessTitle: $('headlessTitle'),
+  headlessUrl: $('headlessUrl'),
+  headlessStats: $('headlessStats'),
+  headlessProgressFill: $('headlessProgressFill'),
+  headlessProgressPct: $('headlessProgressPct'),
+  headlessPreviewZh: $('headlessPreviewZh'),
+  headlessPreviewOrig: $('headlessPreviewOrig'),
+  headlessPlayNowBtn: $('headlessPlayNowBtn'),
+  headlessPauseBtn: $('headlessPauseBtn'),
+  headlessExportBtn: $('headlessExportBtn'),
+
   ytPlayerHost: $('ytPlayerHost'),
   audioFileBackdrop: $('audioFileBackdrop'),
   audioDisc: $('audioDisc'),
@@ -281,17 +248,13 @@ const dom = {
   nativeVideo: $('nativeVideo'),
   seekHud: $('seekHud'),
   embedIframe: $('embedIframe'),
-  captureStage: $('captureStage'),
-  captureVideoWrap: $('captureVideoWrap'),
-  captureVideo: $('captureVideo'),
-  cropOverlay: $('cropOverlay'),
-  cropSelectionBox: $('cropSelectionBox'),
   webpageFallback: $('webpageFallback'),
+  webpageFallbackIcon: $('webpageFallbackIcon'),
+  webpageFallbackTitle: $('webpageFallbackTitle'),
   webpageFallbackDesc: $('webpageFallbackDesc'),
+  fallbackImportSubBtn: $('fallbackImportSubBtn'),
+  fallbackLocalFileBtn: $('fallbackLocalFileBtn'),
   openOriginalPageLink: $('openOriginalPageLink'),
-  fallbackOpenAndPipBtn: $('fallbackOpenAndPipBtn'),
-  fallbackPipOnlyBtn: $('fallbackPipOnlyBtn'),
-  fallbackCaptureBtn: $('fallbackCaptureBtn'),
 
   subtitleDock: $('subtitleDock'),
   pretransBarWrap: $('pretransBarWrap'),
@@ -317,7 +280,6 @@ const dom = {
   pretransPauseBtn: $('pretransPauseBtn'),
   retransChunkBtn: $('retransChunkBtn'),
   exportSrtBtn: $('exportSrtBtn'),
-  floatingPipBtn: $('floatingPipBtn'),
   fullscreenBtn: $('fullscreenBtn'),
 
   transcriptPanel: $('transcriptPanel'),
@@ -354,12 +316,6 @@ const dom = {
   usageStatsText: $('usageStatsText'),
   resetUsageBtn: $('resetUsageBtn'),
 
-  bookmarkletModal: $('bookmarkletModal'),
-  closeBookmarkletBtn: $('closeBookmarkletBtn'),
-  doneBookmarkletBtn: $('doneBookmarkletBtn'),
-  bookmarkletDragLink: $('bookmarkletDragLink'),
-  copyBookmarkletBtn: $('copyBookmarkletBtn'),
-
   cloudVaultModal: $('cloudVaultModal'),
   cloudVaultCountBadge: $('cloudVaultCountBadge'),
   closeCloudVaultBtn: $('closeCloudVaultBtn'),
@@ -378,7 +334,7 @@ const dom = {
 // ============================================================================
 
 let toastTimer = null;
-function showToast(message, durationMs = 3200) {
+function showToast(message, durationMs = 3400) {
   dom.toast.textContent = message;
   dom.toast.classList.remove('hidden');
   clearTimeout(toastTimer);
@@ -388,299 +344,8 @@ function showToast(message, durationMs = 3200) {
 }
 
 function setStatus(kind, text) {
-  state.lastStatusKind = kind;
-  state.lastStatusText = text;
   dom.statusDot.className = `status-dot ${kind}`;
   dom.statusText.textContent = text;
-  syncFloatingPip();
-}
-
-// ============================================================================
-// Always-On-Top Floating Subtitle Bar (Document Picture-in-Picture)
-// ============================================================================
-
-const floatingPip = new FloatingSubtitlePiP({
-  onModelChange: (val) => {
-    handlePipModelChange(val);
-  },
-  onPickTab: (pipWin, opts = {}) => {
-    startTabCapture({ preferFloating: true, callerWindow: pipWin, theaterMode: opts.theaterMode ?? null });
-  },
-  onToggleTheaterMode: (nextTheater) => {
-    setSyncTheaterMode(nextTheater);
-  },
-  onDelayChange: (sec) => {
-    setSyncDelaySec(sec);
-  },
-  onCropChange: (crop) => {
-    if (crop) {
-      applyVideoCrop(crop);
-    } else {
-      clearVideoCrop();
-    }
-  },
-  onVolumeChange: ({ muted, volume }) => {
-    state.syncMuted = Boolean(muted);
-    if (typeof volume === 'number' && Number.isFinite(volume)) {
-      state.syncVolume = Math.max(0, Math.min(1, volume));
-    }
-    state.syncDelayBuffer?.setMuted(state.syncMuted);
-    state.syncDelayBuffer?.setVolume(state.syncVolume);
-  },
-  onTogglePause: () => {
-    toggleCapturePause();
-  },
-  onToggleOriginal: () => {
-    state.settings.showOriginal = !state.settings.showOriginal;
-    saveSettingsToStorage();
-    applySettingsToUI();
-  },
-  onFontStep: (delta) => {
-    state.settings.fontSizeIndex = Math.max(
-      0,
-      Math.min(FONT_SIZES.length - 1, (state.settings.fontSizeIndex || 1) + delta)
-    );
-    saveSettingsToStorage();
-    applySettingsToUI();
-  },
-  onCloudSave: () => {
-    syncCurrentSubtitlesToCloud({ complete: false, silent: false });
-  },
-  onExportSrt: () => {
-    exportSrtFile();
-  },
-  onStopCapture: () => {
-    if (state.mode === 'capture') {
-      if (state.cues.length > 0 && isCloudConfigured(state.settings) && state.mediaIdentity) {
-        syncCurrentSubtitlesToCloud({ complete: false, silent: true });
-      }
-      stopTabCaptureInternal();
-      setStatus('idle', '已停止分頁即時翻譯');
-      syncFloatingPip();
-    }
-  },
-  onClose: () => {
-    dom.floatingPipBtn?.classList.remove('pip-active');
-    // If closing PiP while Sync Delay Theater was running inside PiP, move delayed playback cleanly to main tab!
-    if (state.mode === 'capture' && state.captureStream && state.syncTheaterActive) {
-      applyCapturePlaybackMode();
-    }
-  },
-});
-
-function getSelectedPipModelValue() {
-  const isLiveMode = state.mode === 'capture' || (state.mode === 'local' && state.localTranslateMode === 'realtime');
-  const eng = state.settings.liveEngine || 'vad';
-  if (isLiveMode || state.mode === 'empty' || state.mode === 'webpage') {
-    if (eng === 'live-translate') return 'live-translate:gemini-3.5-live-translate-preview';
-    if (eng === 'live') return 'live:gemini-3.8-live';
-  }
-  return `vad:${state.settings.model || 'gemini-3.5-flash-lite'}`;
-}
-
-function handlePipModelChange(rawVal) {
-  const str = String(rawVal || '');
-  const colonIdx = str.indexOf(':');
-  if (colonIdx === -1) return;
-  const eng = str.slice(0, colonIdx);
-  const modelId = str.slice(colonIdx + 1);
-
-  if (eng === 'live-translate' || eng === 'live') {
-    state.settings.liveEngine = eng;
-    state.settings.liveModel = modelId;
-  } else {
-    state.settings.liveEngine = 'vad';
-    state.settings.model = modelId;
-  }
-  saveSettingsToStorage();
-  applySettingsToUI();
-
-  if (state.mode === 'capture' && state.captureStream) {
-    state.liveQueue = [];
-    state.liveLatestDisplayedSeq = ++state.liveStreamSeq;
-    startLiveAudioPipeline();
-  } else if (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
-    state.liveQueue = [];
-    startLocalMediaRealtimePipeline();
-  } else {
-    showToast(`已切換翻譯模型：${modelId}`);
-  }
-  syncFloatingPip();
-}
-
-function scheduleLiveSubtitleFade() {
-  if (state.liveClearTimer) {
-    clearTimeout(state.liveClearTimer);
-    state.liveClearTimer = null;
-  }
-  // In Sync Theater mode, syncSubtitleLoop() cleanly clears cues based on exact playback timestamps
-  if (state.mode !== 'capture' || state.syncTheaterActive) return;
-  state.liveClearTimer = setTimeout(() => {
-    state.liveClearTimer = null;
-    if (state.mode === 'capture' && !state.capturePaused && !state.syncTheaterActive) {
-      dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '';
-      dom.subOrig.textContent = '';
-      syncFloatingPip();
-    }
-  }, 5500);
-}
-
-function updateCaptureSyncUI() {
-  const supported = isSyncDelayBufferSupported();
-  const enabled = Boolean(state.settings.syncTheaterEnabled && supported);
-  const delaySec = Math.max(2, Math.min(5, Math.round(Number(state.settings.syncDelaySec) || 3)));
-  if (dom.captureSyncModeBtn) {
-    dom.captureSyncModeBtn.classList.toggle('hidden', !supported);
-    dom.captureSyncModeBtn.classList.toggle('active', enabled);
-    dom.captureSyncModeBtn.textContent = enabled ? `📺 ${delaySec}秒對嘴：開` : '🪟 原網頁直看';
-  }
-  if (dom.captureDelaySelect) {
-    dom.captureDelaySelect.classList.toggle('hidden', !(supported && enabled));
-    dom.captureDelaySelect.value = String(delaySec);
-  }
-}
-
-function updateSyncLeadStatus() {
-  if (state.mode !== 'capture' || !state.syncTheaterActive || !state.syncBufferReady || state.capturePaused) return;
-  const delay = Math.round(Number(state.settings.syncDelaySec) || 3);
-  const lead = state.lastLeadMarginSec;
-  if (typeof lead === 'number' && Number.isFinite(lead)) {
-    if (lead >= 0) {
-      setStatus('live', `🎯 0.0s 對嘴（緩衝 ${delay}s・提前 ${lead.toFixed(1)}s 譯好）`);
-    } else if (lead > -0.6) {
-      setStatus('live', `🎯 0.0s 對嘴（緩衝 ${delay}s・即時跟上）`);
-    } else if (delay < 5) {
-      setStatus('live', `📺 同步劇院（緩衝 ${delay}s・可調至 ${Math.min(5, delay + 1)}s）`);
-    } else {
-      setStatus('live', `📺 同步劇院（緩衝 ${delay}s・對嘴播放中）`);
-    }
-  } else {
-    setStatus('live', `🎯 0.0s 同步對嘴中（緩衝 ${delay}s）`);
-  }
-}
-
-async function setSyncTheaterMode(enabled) {
-  const supported = isSyncDelayBufferSupported();
-  const next = Boolean(enabled && supported);
-  state.settings.syncTheaterEnabled = next;
-  saveSettingsToStorage();
-  updateCaptureSyncUI();
-
-  if (state.mode === 'capture' && state.captureStream) {
-    await applyCapturePlaybackMode();
-    showToast(
-      next
-        ? `📺 已開啟 ${state.settings.syncDelaySec} 秒同步緩衝劇院（0.0 秒對嘴中文字幕）`
-        : '🪟 已切換為輕量字幕條（直接看原網頁，0ms 同步原音）',
-      3200
-    );
-  } else {
-    syncFloatingPip();
-  }
-}
-
-function setSyncDelaySec(sec) {
-  const clamped = Math.max(2, Math.min(5, Math.round(Number(sec) || 3)));
-  state.settings.syncDelaySec = clamped;
-  saveSettingsToStorage();
-  updateCaptureSyncUI();
-  if (state.syncDelayBuffer && state.syncDelayBuffer.running) {
-    state.syncDelayBuffer.setDelaySec(clamped);
-    showToast(`⏱ 同步緩衝已調整為 ${clamped} 秒`, 2200);
-  }
-  syncFloatingPip();
-}
-
-function syncFloatingPip(override = {}) {
-  if (!floatingPip.isOpen) return;
-  const capturing = state.mode === 'capture' && Boolean(state.captureStream);
-  const hasActiveMedia =
-    capturing || state.mode === 'youtube' || state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls';
-  const supported = isSyncDelayBufferSupported();
-  const theaterMode = Boolean(state.settings.syncTheaterEnabled && supported);
-  const delaySec = Math.max(2, Math.min(5, Math.round(Number(state.settings.syncDelaySec) || 3)));
-
-  floatingPip.update({
-    zh: dom.subZh?.textContent || '',
-    orig: dom.subOrig?.textContent || '',
-    interim: Boolean(dom.subZh?.classList.contains('interim')),
-    showOriginal: Boolean(state.settings.showOriginal),
-    fontSizeIndex: state.settings.fontSizeIndex,
-    statusKind: state.lastStatusKind,
-    statusText: state.lastStatusText,
-    capturing,
-    paused: Boolean(state.capturePaused),
-    needsPickTab: !hasActiveMedia,
-    showCloudBtn: isCloudConfigured(state.settings) && Boolean(state.mediaIdentity),
-    cueCount: state.cues.length,
-    selectedModelValue: getSelectedPipModelValue(),
-    theaterMode,
-    delaySec,
-    buffering: Boolean(capturing && state.syncTheaterActive && !state.syncBufferReady),
-    bufferSec: state.syncBufferSec || 0,
-    bufferTargetSec: delaySec,
-    syncSupported: supported,
-    ...override,
-  });
-}
-
-async function openFloatingSubtitleBar({ promptPickTab = false } = {}) {
-  if (!isDocumentPiPSupported()) {
-    showToast('此瀏覽器不支援置頂懸浮視窗（請使用新版 Chrome / Edge），改用分頁同步播放模式', 4500);
-    await startTabCapture();
-    return false;
-  }
-  if (!state.settings.apiKey && state.mode !== 'youtube' && state.mode !== 'local') {
-    showToast('請先設定 Gemini API Key 才能即時翻譯字幕');
-    openSettingsModal();
-    return false;
-  }
-  try {
-    const alreadyCapturingTheater =
-      state.mode === 'capture' &&
-      Boolean(state.captureStream) &&
-      Boolean(state.settings.syncTheaterEnabled && isSyncDelayBufferSupported());
-    const openWidth = alreadyCapturingTheater ? 960 : 940;
-    const openHeight = alreadyCapturingTheater ? 640 : promptPickTab ? 196 : 158;
-    await floatingPip.open({ width: openWidth, height: openHeight });
-    dom.floatingPipBtn?.classList.add('pip-active');
-    syncFloatingPip(promptPickTab ? { needsPickTab: true } : {});
-    if (alreadyCapturingTheater) {
-      await applyCapturePlaybackMode();
-    }
-    return true;
-  } catch (err) {
-    showToast(`無法開啟置頂懸浮視窗：${err.message}`, 4500);
-    return false;
-  }
-}
-
-function toggleCapturePause() {
-  if (state.mode !== 'capture') return;
-  state.capturePaused = !state.capturePaused;
-  if (state.capturePaused) {
-    state.audioCapture?.setPaused(true, { flush: true });
-    state.liveClient?.sendAudioStreamEnd();
-    if (dom.capturePauseBtn) {
-      dom.capturePauseBtn.textContent = '▶ 繼續';
-      dom.capturePauseBtn.classList.add('active');
-    }
-    setStatus('ready', '⏸ 已暫停即時翻譯（靜止不消耗 API）');
-  } else {
-    state.audioCapture?.resumeContext?.();
-    state.audioCapture?.setPaused(false);
-    if (dom.capturePauseBtn) {
-      dom.capturePauseBtn.textContent = '⏸ 暫停';
-      dom.capturePauseBtn.classList.remove('active');
-    }
-    if (state.syncTheaterActive) {
-      updateSyncLeadStatus();
-    } else {
-      setStatus('live', `🎙️ 分頁即時聽譯中（${state.settings.model}）`);
-    }
-  }
-  syncFloatingPip();
 }
 
 function formatTime(sec) {
@@ -703,13 +368,12 @@ function updateLangBadge(code) {
   if (!code) return;
   state.detectedLang = code;
   const src = LANG_LABEL_MAP[code.slice(0, 2)] || code.toUpperCase();
-  const dst = state.settings.targetLang === 'en' ? '英' : '中';
-  dom.detectedLangBadge.textContent = `${src} → ${dst}`;
+  dom.detectedLangBadge.textContent = `${src} → 中`;
   dom.detectedLangBadge.classList.remove('hidden');
 }
 
 // ============================================================================
-// Persistence (Settings, Usage, Subtitle Cache)
+// Persistence (Settings, Usage, Subtitle Cache, Cloud Vault)
 // ============================================================================
 
 function loadSettings() {
@@ -722,7 +386,6 @@ function loadSettings() {
   state.settings = { ...DEFAULT_SETTINGS, ...saved };
   state.settings.targetLang = normalizeChineseTargetLang(state.settings.targetLang);
 
-  // Migrate v1.2 default 120s chunk to v1.3 fast 45s short-chunk default once
   if (!saved.chunkSecMigratedV13) {
     if (Number(saved.chunkSec) === 120 || Number(saved.chunkSec) === 180) {
       state.settings.chunkSec = 45;
@@ -731,7 +394,7 @@ function loadSettings() {
     saveSettingsToStorage();
   }
 
-  // Auto-import Gemini API Key from sibling app `personal-translator-pwa` on same origin!
+  // Auto-import Gemini API Key from sibling app `personal-translator-pwa` on same origin
   if (!state.settings.apiKey) {
     try {
       const sibling = JSON.parse(localStorage.getItem(STORAGE_KEYS.translatorPwaSettings) || '{}');
@@ -758,9 +421,6 @@ function saveSettingsToStorage() {
 
 function applySettingsToUI() {
   dom.quickModelSelect.value = state.settings.model;
-  dom.liveEngineSelect.value = state.settings.liveEngine || 'vad';
-  dom.localLiveEngineSelect.value = state.settings.liveEngine || 'vad';
-  updateCaptureSyncUI();
   dom.apiKeyBanner.classList.toggle('hidden', Boolean(state.settings.apiKey));
 
   dom.subtitleDisplay.classList.toggle('hide-orig', !state.settings.showOriginal);
@@ -777,7 +437,6 @@ function applySettingsToUI() {
   applyTranscriptCollapsedUI();
   applyPlaybackRateUI();
   updateCloudStatusUI();
-  syncFloatingPip();
 }
 
 function updateCloudStatusUI() {
@@ -793,16 +452,19 @@ function updateCloudStatusUI() {
     dom.settingsCloudStatePill.classList.toggle('connected', connected);
   }
   updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
 }
 
 function updateSubtitleSourceBadgeUI() {
   const hasVideo = state.mode !== 'empty';
-  const canGenerate =
-    state.mode === 'youtube' || state.mode === 'local';
+  const canGenerate = state.mode === 'youtube' || state.mode === 'local' || state.mode === 'direct';
 
   if (dom.generateFullSubBtn) {
-    dom.generateFullSubBtn.classList.toggle('hidden', !canGenerate);
-    if (state.fullSubGenActive && (state.pretransRunning || (state.localLookAheadEngine === 'scout' && state.localRealtimeEnabled))) {
+    dom.generateFullSubBtn.classList.toggle('hidden', !canGenerate || state.headlessMode);
+    if (
+      state.fullSubGenActive &&
+      (state.pretransRunning || (state.localLookAheadEngine === 'scout' && state.localRealtimeEnabled))
+    ) {
       const doneCnt = state.segments.filter((s) => s.status === 'done').length;
       const totCnt = state.segments.length;
       const pct = totCnt > 0 ? Math.round((doneCnt / totCnt) * 100) : 0;
@@ -822,7 +484,7 @@ function updateSubtitleSourceBadgeUI() {
     dom.cloudSyncNowBtn.classList.toggle('hidden', !showSyncBtn);
     if (showSyncBtn) {
       dom.cloudSyncNowBtn.textContent = state.cloudSyncInFlight
-        ? '☁️ 同步中...'
+        ? '☁️ 上傳中...'
         : state.cloudSyncedCueCount >= state.cues.length && state.cloudSyncedCueCount > 0
           ? '☁️ 雲端已存'
           : '☁️ 存雲端';
@@ -839,17 +501,99 @@ function updateSubtitleSourceBadgeUI() {
   dom.subSourceBadge.classList.remove('hidden');
   if (state.subtitleSource === 'cloud-complete') {
     dom.subSourceBadge.classList.add('cloud');
-    dom.subSourceBadge.textContent = '☁️ 雲端自動匯入（免即時生成）';
+    dom.subSourceBadge.textContent = '☁️ 雲端自動套用（$0）';
   } else if (state.subtitleSource === 'imported') {
-    dom.subSourceBadge.textContent = '📥 已匯入字幕檔（免即時生成）';
+    dom.subSourceBadge.textContent = '📥 已匯入字幕檔';
   } else if (state.subtitleSource === 'local-complete') {
-    dom.subSourceBadge.textContent = '✅ 完整字幕就緒（免即時生成）';
+    dom.subSourceBadge.textContent = '✅ 完整字幕就緒';
   } else if (state.subtitleSource === 'ai-generating') {
     dom.subSourceBadge.classList.add('working');
-    dom.subSourceBadge.textContent = '⚡ 正在產生完整字幕檔...';
+    dom.subSourceBadge.textContent = '⚡ 背景產生字幕中...';
   } else {
     dom.subSourceBadge.classList.add('hidden');
   }
+}
+
+function updateHeadlessWorkbenchUI() {
+  if (!state.headlessMode || !dom.headlessSubStage) return;
+
+  const total = state.segments.length;
+  const done = state.segments.filter((s) => s.status === 'done').length;
+  const isComplete = Boolean(state.importedSubtitleLock || (total > 0 && done === total && state.duration > 0));
+  const pct = isComplete ? 100 : total > 0 ? Math.min(99, Math.round((done / total) * 100)) : 0;
+
+  dom.headlessTitle.textContent = dom.videoTitle.textContent || state.source?.canonicalUrl || '影片字幕產生中';
+  dom.headlessUrl.textContent = state.source?.canonicalUrl || state.source?.url || '';
+
+  if (state.source?.type === 'youtube' && state.source.videoId) {
+    const thumbUrl = `https://i.ytimg.com/vi/${state.source.videoId}/hqdefault.jpg`;
+    if (dom.headlessThumbImg.src !== thumbUrl) {
+      dom.headlessThumbImg.src = thumbUrl;
+    }
+    dom.headlessThumbImg.classList.remove('hidden');
+    dom.headlessThumbFallback.classList.add('hidden');
+    dom.headlessBackdrop.style.backgroundImage = `url("${thumbUrl}")`;
+  } else {
+    dom.headlessThumbImg.classList.add('hidden');
+    dom.headlessThumbFallback.classList.remove('hidden');
+    dom.headlessBackdrop.style.backgroundImage = '';
+  }
+
+  dom.headlessProgressFill.style.width = `${pct}%`;
+  dom.headlessProgressPct.textContent = `${pct}%`;
+
+  const cloudOn = isCloudConfigured(state.settings);
+  dom.headlessCloudPill.classList.toggle(
+    'synced',
+    Boolean(isComplete && cloudOn && state.cloudSyncedCueCount > 0 && !state.cloudSyncInFlight)
+  );
+  if (!cloudOn) {
+    dom.headlessCloudPill.textContent = '💾 本機快取（設定 Google Drive 可自動存雲端）';
+  } else if (state.cloudSyncInFlight) {
+    dom.headlessCloudPill.textContent = '☁️ 正在自動上傳至 Google Drive 雲端...';
+  } else if (isComplete && state.cloudSyncedCueCount > 0) {
+    dom.headlessCloudPill.textContent = '☁️ 已自動存至 Google Drive 並綁定網址（下次自動套用）';
+  } else if (state.cloudSyncedCueCount > 0) {
+    dom.headlessCloudPill.textContent = `☁️ 已雲端備份 ${state.cloudSyncedCueCount} 句（完成將自動更新完整版）`;
+  } else {
+    dom.headlessCloudPill.textContent = '☁️ 完成後將自動上傳 Google Drive 並綁定網址';
+  }
+
+  dom.headlessModePill.classList.toggle('done', isComplete);
+  if (isComplete) {
+    dom.headlessModePill.textContent =
+      state.subtitleSource === 'cloud-complete'
+        ? '✅ 完整中文字幕已自動存雲端'
+        : '✅ 完整中文字幕產生完成';
+    const durInfo = state.duration > 0 ? ` · 片長 ${formatTime(state.duration)}` : '';
+    dom.headlessStats.textContent = `共 ${state.cues.length} 句中文字幕${durInfo}・下次貼此網址播放將自動套用！`;
+    dom.headlessPauseBtn.classList.add('hidden');
+  } else if (state.pretransPaused) {
+    dom.headlessModePill.textContent = '⏸ 已暫停產生字幕';
+    dom.headlessStats.textContent = `已翻譯 ${done}/${total || '?'} 段 · 共 ${state.cues.length} 句（點下方按鈕可繼續）`;
+    dom.headlessPauseBtn.classList.remove('hidden');
+    dom.headlessPauseBtn.textContent = '▶ 繼續產生';
+  } else {
+    dom.headlessModePill.textContent = '✨ 免播放・背景產生中文字幕中';
+    const segLabel = total > 0 ? `${done}/${total} 段` : '解析音軌中';
+    dom.headlessStats.textContent = `進度：${segLabel} · 已翻出 ${state.cues.length} 句中文字幕（無需播放影片）`;
+    dom.headlessPauseBtn.classList.remove('hidden');
+    dom.headlessPauseBtn.textContent = '⏸ 暫停產生';
+  }
+
+  const latest = state.cues.length > 0 ? state.cues[state.cues.length - 1] : null;
+  if (latest) {
+    dom.headlessPreviewZh.textContent = `[${formatTime(latest.start)}] ${latest.translation}`;
+    dom.headlessPreviewOrig.textContent = state.settings.showOriginal ? latest.original || '' : '';
+  } else if (isComplete) {
+    dom.headlessPreviewZh.textContent = '此影片似乎沒有偵測到人聲對話。';
+    dom.headlessPreviewOrig.textContent = '';
+  } else {
+    dom.headlessPreviewZh.textContent = '⏳ 正在背景分析音軌並翻譯繁體中文字幕（約 5～10 秒出第一批）...';
+    dom.headlessPreviewOrig.textContent = '完成後會自動存到 Google Drive 雲端字幕庫，不需手動上傳下載';
+  }
+
+  dom.headlessExportBtn.classList.toggle('hidden', state.cues.length === 0);
 }
 
 let seekHudTimer = null;
@@ -873,7 +617,7 @@ function applyTranscriptCollapsedUI() {
     dom.topTranscriptToggleBtn.classList.toggle('active-toggle', !collapsed);
   }
   if (dom.toggleTranscriptBtn) {
-    dom.toggleTranscriptBtn.textContent = collapsed ? '☰ 展開時間軸' : '☰ 收合時間軸';
+    dom.toggleTranscriptBtn.textContent = collapsed ? '☰ 展開字幕' : '☰ 收合字幕';
   }
 }
 
@@ -886,102 +630,104 @@ function toggleTranscriptPanel(forceCollapsed) {
 
 function applyPlaybackRateUI() {
   const rate = Number(state.settings.playbackRate) || 1;
-  if (dom.speedControlGroup) {
-    dom.speedControlGroup.querySelectorAll('.speed-btn').forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.rate) === rate);
-    });
-  }
+  if (!dom.speedControlGroup) return;
+  dom.speedControlGroup.querySelectorAll('.speed-btn').forEach((btn) => {
+    const r = Number(btn.dataset.rate);
+    btn.classList.toggle('active', Math.abs(r - rate) < 0.05);
+  });
 }
 
 function setPlaybackRate(rate, { notify = true } = {}) {
-  const cleanRate = [1, 1.5, 2].includes(Number(rate)) ? Number(rate) : 1;
-  state.settings.playbackRate = cleanRate;
+  const validRates = [1, 1.5, 2];
+  const chosen = validRates.includes(Number(rate)) ? Number(rate) : 1;
+  state.settings.playbackRate = chosen;
   saveSettingsToStorage();
   applyPlaybackRateUI();
 
   if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
     try {
-      state.ytPlayer.setPlaybackRate(cleanRate);
+      state.ytPlayer.setPlaybackRate(chosen);
     } catch {
       // ignore
     }
-  }
-  if (dom.nativeVideo) {
+  } else if (state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls') {
     try {
-      dom.nativeVideo.playbackRate = cleanRate;
+      dom.nativeVideo.playbackRate = chosen;
     } catch {
       // ignore
     }
+    if (state.mode === 'local' && state.lookAheadScout) {
+      state.lookAheadScout.setMainPlaybackRate(chosen);
+    }
   }
-  if (state.lookAheadScout) {
-    state.lookAheadScout.setMainPlaybackRate(cleanRate);
-  }
+
   if (notify) {
-    showSeekHud(`⚡ 播放速度 ${cleanRate.toFixed(1)}x`);
+    showSeekHud(`⚡ ${chosen.toFixed(1)}x 倍速`);
   }
 }
 
 function seekByDelta(deltaSec) {
+  if (state.headlessMode) return;
+  const delta = Number(deltaSec) || 0;
+  if (!delta) return;
+
   if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
+    const cur = getCurrentPlayerTime();
+    const dur = Number(state.ytPlayer.getDuration?.()) || state.duration || 0;
+    const target = Math.max(0, dur > 0 ? Math.min(dur - 0.2, cur + delta) : cur + delta);
     try {
-      const cur = Number(state.ytPlayer.getCurrentTime()) || 0;
-      const dur = Number(state.ytPlayer.getDuration()) || 0;
-      const next = Math.max(0, dur > 0 ? Math.min(dur, cur + deltaSec) : cur + deltaSec);
-      state.ytPlayer.seekTo(next, true);
-      if (!state.importedSubtitleLock) {
-        prioritizeChunkForTime(next);
-      }
-      const arrow = deltaSec >= 0 ? `⏩ +${deltaSec} 秒` : `⏪ ${deltaSec} 秒`;
-      showSeekHud(`${arrow}（${formatTime(next)}）`);
+      state.ytPlayer.seekTo(target, true);
     } catch {
       // ignore
     }
+    if (!state.importedSubtitleLock) {
+      prioritizeChunkForTime(target);
+    }
+    showSeekHud(delta > 0 ? `⏩ +${delta} 秒` : `⏪ ${delta} 秒`);
+    syncSubtitleLoop();
     return;
   }
 
   if (state.mode === 'local' || state.mode === 'direct' || state.mode === 'hls') {
     const cur = Number(dom.nativeVideo.currentTime) || 0;
     const dur = Number.isFinite(dom.nativeVideo.duration) ? dom.nativeVideo.duration : 0;
-    const next = Math.max(0, dur > 0 ? Math.min(dur, cur + deltaSec) : cur + deltaSec);
-    dom.nativeVideo.currentTime = next;
+    const target = Math.max(0, dur > 0 ? Math.min(dur - 0.1, cur + delta) : cur + delta);
+    dom.nativeVideo.currentTime = target;
     if (!state.importedSubtitleLock) {
-      if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
-        state.audioCapture?.clearBuffers();
-        state.liveClient?.sendAudioStreamEnd();
-      } else if (state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
-        handleLookAheadSeek(next);
+      if (state.mode === 'local' && state.localLookAheadEngine === 'scout') {
+        handleLookAheadSeek(target);
       } else {
-        prioritizeChunkForTime(next);
+        prioritizeChunkForTime(target);
       }
     }
-    const arrow = deltaSec >= 0 ? `⏩ +${deltaSec} 秒` : `⏪ ${deltaSec} 秒`;
-    showSeekHud(`${arrow}（${formatTime(next)}）`);
+    showSeekHud(delta > 0 ? `⏩ +${delta} 秒` : `⏪ ${delta} 秒`);
+    syncSubtitleLoop();
   }
 }
 
 function loadUsage() {
-  const mk = currentMonthKey();
+  const mKey = currentMonthKey();
   try {
-    const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.usage) || '{}');
-    if (raw && raw.monthKey === mk) {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEYS.usage) || 'null');
+    if (raw && raw.monthKey === mKey) {
       state.usage = {
-        monthKey: mk,
+        monthKey: mKey,
         calls: Number(raw.calls) || 0,
         usd: Number(raw.usd) || 0,
       };
     } else {
-      state.usage = { monthKey: mk, calls: 0, usd: 0 };
+      state.usage = { monthKey: mKey, calls: 0, usd: 0 };
     }
   } catch {
-    state.usage = { monthKey: mk, calls: 0, usd: 0 };
+    state.usage = { monthKey: mKey, calls: 0, usd: 0 };
   }
   renderUsage();
 }
 
 function recordUsage({ model, usage }) {
-  const mk = currentMonthKey();
-  if (state.usage.monthKey !== mk) {
-    state.usage = { monthKey: mk, calls: 0, usd: 0 };
+  const mKey = currentMonthKey();
+  if (state.usage.monthKey !== mKey) {
+    state.usage = { monthKey: mKey, calls: 0, usd: 0 };
   }
   const cost = calculateUsageCostUsd(model, usage);
   state.usage.calls += 1;
@@ -1030,10 +776,10 @@ function saveSubtitleCache({ complete = null, syncCloud = false, forceCloud = fa
     cues: state.cues,
   };
 
-  // Unlimited IndexedDB storage (never hits 5MB localStorage ceiling on 2.5-hour movies!)
+  // Unlimited IndexedDB storage (never hits 5MB localStorage ceiling on long videos)
   idbSaveSubtitle(payload).catch(() => {});
 
-  // Keep lightweight localStorage mirror for smaller caches (< 400KB) for backward compatibility
+  // Lightweight localStorage mirror for smaller caches (< 400KB)
   try {
     const serialized = JSON.stringify(payload);
     if (serialized.length < 400_000) {
@@ -1084,13 +830,22 @@ async function syncCurrentSubtitlesToCloud({ complete = false, silent = true } =
     if (!silent) showToast('目前尚無字幕可上傳至雲端');
     return false;
   }
-  if (state.cloudSyncInFlight && silent) return false;
+
+  // Queue pending upload instead of dropping it so 100% completion ALWAYS reaches Google Drive!
+  if (state.cloudSyncInFlight) {
+    state.pendingCloudSync = {
+      complete: Boolean(complete || state.pendingCloudSync?.complete),
+      silent: Boolean(silent && (state.pendingCloudSync?.silent ?? true)),
+    };
+    return false;
+  }
 
   const myToken = state.sessionToken;
   const doneIndices = state.segments.filter((s) => s.status === 'done').map((s) => s.index);
   const cueSnapshotLen = state.cues.length;
   state.cloudSyncInFlight = true;
   updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
 
   try {
     const res = await saveCloudSubtitle(state.settings, {
@@ -1129,6 +884,13 @@ async function syncCurrentSubtitlesToCloud({ complete = false, silent = true } =
   } finally {
     state.cloudSyncInFlight = false;
     updateSubtitleSourceBadgeUI();
+    updateHeadlessWorkbenchUI();
+
+    if (myToken === state.sessionToken && state.pendingCloudSync) {
+      const next = state.pendingCloudSync;
+      state.pendingCloudSync = null;
+      syncCurrentSubtitlesToCloud(next);
+    }
   }
 }
 
@@ -1194,21 +956,6 @@ function haltAllAiPipelines() {
   abortAllPretransControllers();
   state.lookAheadEpoch += 1;
   stopLocalLookAheadPipeline();
-  stopLocalRealtimePipeline();
-
-  if (state.mode === 'capture') {
-    state.liveQueue = [];
-    if (state.audioCapture) {
-      state.audioCapture.stop();
-      state.audioCapture = null;
-    }
-    if (state.liveClient) {
-      state.liveClient.disconnect(true);
-      state.liveClient = null;
-    }
-    dom.audioMeterFill.style.width = '0%';
-  }
-
   updatePauseButtonUI();
 }
 
@@ -1222,7 +969,6 @@ function applyImportedOrMatchedSubtitles({
 }) {
   if (!Array.isArray(cues) || cues.length === 0) return;
 
-  // Immediately stop ALL realtime AI / scout / pre-translation pipelines (User Req #2: 匯入後不再即時生成!)
   haltAllAiPipelines();
 
   state.importedSubtitleLock = true;
@@ -1243,7 +989,7 @@ function applyImportedOrMatchedSubtitles({
   dom.retransChunkBtn.classList.add('hidden');
 
   if (state.mode === 'local') {
-    dom.audioBackdropSub.textContent = '✅ 已載入完整字幕檔（免即時生成・0 延遲精準同步）';
+    dom.audioBackdropSub.textContent = '✅ 已套用完整字幕檔（0 延遲精準對嘴・$0 重複花費）';
     updateLocalToolbarUI();
   }
 
@@ -1251,18 +997,19 @@ function applyImportedOrMatchedSubtitles({
   state.activeSubRenderKey = '';
   renderTranscriptList();
   updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
   syncSubtitleLoop();
 
   if (source === 'cloud-complete') {
     state.cloudSyncedCueCount = state.cues.length;
-    setStatus('ready', `☁️ 雲端自動媒合成功・已匯入 ${state.cues.length} 句完整字幕（免即時生成）`);
-    showToast(`☁️ 雲端自動媒合成功！已自動匯入 ${state.cues.length} 句字幕（免即時生成）`, 4200);
+    setStatus('ready', `☁️ 雲端自動媒合成功・已自動套用 ${state.cues.length} 句完整字幕（$0）`);
+    showToast(`☁️ 雲端自動媒合成功！已套用 ${state.cues.length} 句中文字幕（免重翻）`, 4200);
   } else if (source === 'local-complete') {
-    setStatus('ready', `✅ 已載入完整字幕（${state.cues.length} 句・免即時生成）`);
-    showToast(`⚡ 已自動匯入完整字幕快取（${state.cues.length} 句・免即時生成）`, 3600);
+    setStatus('ready', `✅ 已載入完整字幕（${state.cues.length} 句・$0）`);
+    showToast(`⚡ 已自動套用本機完整字幕（${state.cues.length} 句）`, 3600);
   } else {
-    setStatus('ready', `📥 已匯入字幕檔「${label || 'SRT'}」（${state.cues.length} 句・已停用即時生成）`);
-    showToast(`📥 已匯入 ${state.cues.length} 句字幕，已自動停用即時 AI 生成！`, 4200);
+    setStatus('ready', `📥 已匯入字幕檔「${label || 'SRT'}」（${state.cues.length} 句）`);
+    showToast(`📥 已匯入 ${state.cues.length} 句字幕！`, 4200);
   }
 
   if (state.cacheKey) {
@@ -1280,8 +1027,7 @@ async function importSubtitleFromFile(file) {
       return;
     }
 
-    // Auto-detect language: if imported subtitle file is foreign (Japanese/English/Korean/etc.),
-    // automatically translate all lines into Chinese while preserving exact timestamps!
+    // Auto-detect foreign subtitle file -> automatically translate all lines to Chinese preserving timestamps!
     if (cuesNeedChineseTranslation(cues)) {
       if (state.settings.apiKey) {
         setStatus('working', `🌐 偵測到外文字幕檔，自動翻譯成中文中（0/${cues.length} 句）...`);
@@ -1314,27 +1060,26 @@ async function importSubtitleFromFile(file) {
       dom.stageMeta.classList.remove('hidden');
       dom.toggleTranscriptBtn.classList.remove('hidden');
       dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = `📥 已匯入 ${cues.length} 句中文字幕！請載入影片檔或貼上網址即可同步播放`;
-      dom.subOrig.textContent = '匯入字幕後將直接播放此字幕檔，不會啟動 AI 即時生成';
+      dom.subZh.textContent = `📥 已匯入 ${cues.length} 句中文字幕！請載入影片檔或貼上網址即可自動套用並存雲端`;
+      dom.subOrig.textContent = '載入對應影音後會自動綁定並上傳 Google Drive';
     } else if (shouldSyncCloud) {
       showToast(`📥 已匯入 ${cues.length} 句中文字幕並自動存至 Google Drive 綁定此影片！`, 4500);
     }
   } catch (err) {
-    showToast(`匯入字幕失敗：${err.message}`, 4500);
+    showToast(`讀取字幕檔失敗：${err.message}`, 4500);
   }
 }
 
 // ============================================================================
-// Subtitle Merging, Active Sync & Transcript Rendering
+// Subtitle Cue Management & Timeline Sync
 // ============================================================================
 
 function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
-  // Replace cues strictly inside [rangeStart, rangeEnd) to allow clean re-translation
-  const kept = state.cues.filter((c) => c.start < rangeStart - 0.1 || c.start >= rangeEnd - 0.1);
+  if (!Array.isArray(newCues)) return;
+  const kept = state.cues.filter((c) => c.start < rangeStart - 0.1 || c.start >= rangeEnd + 0.1);
   const combined = kept.concat(newCues);
   combined.sort((a, b) => a.start - b.start);
 
-  // Deduplicate overlapping boundary lines within 1.4s with same/similar translation
   const deduped = [];
   for (const c of combined) {
     const prev = deduped[deduped.length - 1];
@@ -1358,164 +1103,23 @@ function mergeCuesIntoState(newCues, rangeStart, rangeEnd) {
   }
   renderTranscriptList();
   saveSubtitleCache();
+  updateHeadlessWorkbenchUI();
 }
 
-function appendLiveCue({
-  original,
-  translation,
-  startSec = null,
-  endSec = null,
-  syncEpoch = null,
-  updateDisplay = true,
-}) {
-  const cleanOrig = String(original || '').trim();
-  const cleanTrans = String(translation || '').trim();
-  const sourceForRescue = cleanTrans || cleanOrig;
-  if (!sourceForRescue) return;
-
-  // Never let untranslated foreign text (Japanese/Korean/English) leak onto the main Chinese subtitle line!
-  const needsRescue = !cleanTrans || needsChineseTranslation(cleanTrans);
-  if (needsRescue && state.settings.apiKey) {
-    const myToken = state.sessionToken;
-    const rescueSrc = cleanOrig && needsChineseTranslation(cleanOrig) ? cleanOrig : sourceForRescue;
-    if (updateDisplay && cleanOrig && !state.syncTheaterActive) {
-      dom.subOrig.textContent = cleanOrig;
-      syncFloatingPip();
-    }
-    translateTextToChineseFast({
-      apiKey: state.settings.apiKey,
-      text: rescueSrc,
-      targetLang: state.settings.targetLang,
-      glossary: state.settings.glossary,
-    })
-      .then((zhText) => {
-        if (myToken !== state.sessionToken) return;
-        const finalZh = String(zhText || '').trim();
-        if (!finalZh) return;
-        commitChineseLiveCue({
-          original: cleanOrig || (finalZh !== rescueSrc ? rescueSrc : ''),
-          translation: finalZh,
-          startSec,
-          endSec,
-          syncEpoch,
-          updateDisplay,
-        });
-      })
-      .catch(() => {});
-    return;
-  }
-
-  commitChineseLiveCue({
-    original: cleanOrig,
-    translation: cleanTrans || cleanOrig,
-    startSec,
-    endSec,
-    syncEpoch,
-    updateDisplay,
-  });
-}
-
-function commitChineseLiveCue({
-  original,
-  translation,
-  startSec = null,
-  endSec = null,
-  syncEpoch = null,
-  updateDisplay = true,
-}) {
-  let start;
-  let end;
-  if (typeof startSec === 'number' && Number.isFinite(startSec)) {
-    start = Math.max(0, startSec);
-    end = typeof endSec === 'number' && endSec > start ? endSec : start + 3.0;
-  } else if (state.mode === 'local') {
-    const cur = Number(dom.nativeVideo.currentTime) || 0;
-    start = Math.max(0, cur - 2.0);
-    end = cur + 1.0;
-  } else {
-    const elapsedSec = Math.max(0, (Date.now() - state.captureStartMs) / 1000);
-    start = Math.max(0, elapsedSec - 2);
-    end = elapsedSec + 2.0;
-  }
-
-  // If rescue translation arrived after delayed playhead already passed end, extend slightly so viewer doesn't miss it
-  if (
-    syncEpoch !== null &&
-    state.syncTheaterActive &&
-    state.syncDelayBuffer &&
-    state.syncBufferReady &&
-    syncEpoch === state.syncBufferEpoch
-  ) {
-    const nowPlay = state.syncDelayBuffer.currentTime;
-    state.lastLeadMarginSec = start - nowPlay;
-    if (end < nowPlay + 0.65) {
-      end = Math.max(end, nowPlay + 2.1);
-    }
-    updateSyncLeadStatus();
-  }
-
-  const cue = {
-    start: Number(start.toFixed(2)),
-    end: Number(end.toFixed(2)),
-    original: original || '',
-    translation: translation || '',
-    createdAt: Date.now(),
-    syncEpoch: syncEpoch ?? null,
-  };
-  if (!cue.translation) return;
-  state.cues.push(cue);
-  if (state.mode === 'local') {
-    state.cues.sort((a, b) => a.start - b.start);
-  }
-  if (state.cues.length > 800) {
-    state.cues.shift();
-  }
-  state.lastTranslatedContext = cue.translation;
-  if (updateDisplay && !state.syncTheaterActive) {
-    dom.subZh.classList.remove('interim');
-    dom.subZh.textContent = cue.translation;
-    dom.subOrig.textContent = cue.original;
-    syncFloatingPip();
-    scheduleLiveSubtitleFade();
-  }
-  renderTranscriptList(true);
-  if (state.mode === 'local') {
-    saveSubtitleCache();
-  } else if (state.mode === 'capture' && state.mediaIdentity) {
-    state.liveCuesSinceCloudSync += 1;
-    if (state.liveCuesSinceCloudSync >= 5) {
-      state.liveCuesSinceCloudSync = 0;
-      saveSubtitleCache({ complete: false, syncCloud: isCloudConfigured(state.settings) });
-    }
-  }
-}
-
-function renderTranscriptList(scrollToTop = false) {
+function renderTranscriptList() {
   const query = (dom.transcriptSearch.value || '').trim().toLowerCase();
   const total = state.cues.length;
   dom.cueCountBadge.textContent = `${total} 句`;
 
   if (total === 0) {
     dom.transcriptList.innerHTML =
-      '<div class="transcript-empty">載入影片後，已翻譯的雙語字幕會即時列在這裡。<br />最新字幕在最上方，點擊任一句即可跳轉！</div>';
+      '<div class="transcript-empty">載入影片或背景產生字幕後，雙語字幕會即時列在這裡。<br />最新字幕在最上方，點擊任一句即可跳轉！</div>';
     return;
   }
 
   // Always show NEWEST subtitle at the top, OLDEST at the bottom
   const indices = [];
-  for (let i = 0; i < total; i++) indices.push(i);
-  const isRealtimeOrder =
-    state.mode === 'capture' || (state.mode === 'local' && state.localTranslateMode === 'realtime');
-  if (isRealtimeOrder) {
-    indices.sort((a, b) => {
-      const ca = state.cues[a].createdAt || 0;
-      const cb = state.cues[b].createdAt || 0;
-      if (cb !== ca) return cb - ca;
-      return b - a;
-    });
-  } else {
-    indices.reverse();
-  }
+  for (let i = total - 1; i >= 0; i--) indices.push(i);
 
   const frag = document.createDocumentFragment();
   let shown = 0;
@@ -1555,22 +1159,26 @@ function renderTranscriptList(scrollToTop = false) {
       btn.appendChild(origEl);
     }
 
-    btn.addEventListener('click', () => seekPlayerTo(c.start));
+    btn.addEventListener('click', () => {
+      if (state.headlessMode) {
+        switchHeadlessToPlayback(c.start);
+      } else {
+        seekPlayerTo(c.start);
+      }
+    });
     frag.appendChild(btn);
   }
 
   dom.transcriptList.innerHTML = '';
   if (shown === 0) {
-    dom.transcriptList.innerHTML = '<div class="transcript-empty">找不到符合關鍵字的字幕</div>';
+    dom.transcriptList.innerHTML = '<div class="transcript-empty">找不到符合搜尋關鍵字的字幕</div>';
   } else {
     dom.transcriptList.appendChild(frag);
-    if (scrollToTop) {
-      dom.transcriptList.scrollTop = 0;
-    }
   }
 }
 
 function getCurrentPlayerTime() {
+  if (state.headlessMode) return 0;
   if (state.mode === 'youtube' && state.ytPlayer && state.ytReady) {
     try {
       return Number(state.ytPlayer.getCurrentTime()) || 0;
@@ -1622,18 +1230,18 @@ function getCoveredContiguousUntil(fromSec) {
 
 function updateLocalBufferBadge() {
   if (!dom.localBufferBadge) return;
-  if (state.mode !== 'local' || state.localTranslateMode === 'realtime') {
+  if (state.mode !== 'local') {
     dom.localBufferBadge.classList.add('hidden');
     return;
   }
   if (state.importedSubtitleLock) {
     dom.localBufferBadge.classList.remove('hidden', 'buffering');
-    dom.localBufferBadge.textContent = `✅ 完整字幕就緒（${state.cues.length} 句・免即時生成）`;
+    dom.localBufferBadge.textContent = `✅ 完整字幕就緒（${state.cues.length} 句・$0）`;
     return;
   }
   const nowSec = getCurrentPlayerTime();
   let coveredUntil = nowSec;
-  if (state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+  if (state.localLookAheadEngine === 'scout') {
     coveredUntil = getCoveredContiguousUntil(nowSec);
   } else if (state.segments.length > 0) {
     const curSeg = getSegmentAtTime(nowSec);
@@ -1655,9 +1263,9 @@ function updateLocalBufferBadge() {
     dom.localBufferBadge.classList.add('buffering');
     const scoutHint =
       state.localLookAheadEngine === 'scout' && state.lookAheadScoutSec > nowSec + 1
-        ? `（分身預聽 ${formatTime(state.lookAheadScoutSec)}）`
+        ? `（進度 ${formatTime(state.lookAheadScoutSec)}）`
         : '';
-    dom.localBufferBadge.textContent = `⏳ 正在超前預譯${scoutHint}...`;
+    dom.localBufferBadge.textContent = `⏳ 背景產生字幕中${scoutHint}...`;
   }
 }
 
@@ -1673,7 +1281,7 @@ function seekPlayerTo(seconds) {
     dom.nativeVideo.currentTime = target;
     dom.nativeVideo.play().catch(() => {});
     if (!state.importedSubtitleLock) {
-      if (state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+      if (state.mode === 'local' && state.localLookAheadEngine === 'scout') {
         handleLookAheadSeek(target);
       } else {
         prioritizeChunkForTime(target);
@@ -1685,7 +1293,6 @@ function seekPlayerTo(seconds) {
 function findCueIndexAtTime(t) {
   const cues = state.cues;
   if (cues.length === 0) return -1;
-  // Binary search for last cue with start <= t
   let lo = 0;
   let hi = cues.length - 1;
   let candidate = -1;
@@ -1704,81 +1311,8 @@ function findCueIndexAtTime(t) {
   return -1;
 }
 
-function findSyncCaptureCueIndexAtTime(t, epoch) {
-  const cues = state.cues;
-  let bestIdx = -1;
-  let bestStart = -1;
-  for (let i = cues.length - 1; i >= 0; i--) {
-    const c = cues[i];
-    if (c.syncEpoch !== epoch) continue;
-    if (c.start <= t && t <= c.end + 0.25) {
-      if (c.start >= bestStart) {
-        bestStart = c.start;
-        bestIdx = i;
-      }
-    }
-  }
-  return bestIdx;
-}
-
 function syncSubtitleLoop() {
-  // Broadcast-Style 0.0s Sync Delay Theater for live Chrome Tab Capture!
-  if (state.mode === 'capture' && state.syncTheaterActive && state.syncDelayBuffer) {
-    if (!state.syncBufferReady) return;
-    const nowSec = state.syncDelayBuffer.currentTime;
-    const adjusted = nowSec + state.subtitleOffsetSec;
-    const idx = findSyncCaptureCueIndexAtTime(adjusted, state.syncBufferEpoch);
-
-    let renderKey = '';
-    let nextZh = '';
-    let nextOrig = '';
-    let nextInterim = false;
-
-    if (idx !== -1) {
-      const cue = state.cues[idx];
-      renderKey = `sync-cue:${idx}:${cue.start}:${cue.translation}`;
-      nextZh = cue.translation;
-      nextOrig = cue.original;
-      nextInterim = false;
-    } else if (
-      state.liveBufferedInterim &&
-      state.liveBufferedInterim.syncEpoch === state.syncBufferEpoch &&
-      adjusted >= state.liveBufferedInterim.start &&
-      adjusted <= state.liveBufferedInterim.start + 6.0 &&
-      state.liveBufferedInterim.translation &&
-      !needsChineseTranslation(state.liveBufferedInterim.translation)
-    ) {
-      renderKey = `sync-interim:${state.liveBufferedInterim.start}:${state.liveBufferedInterim.translation}`;
-      nextZh = state.liveBufferedInterim.translation;
-      nextOrig = state.liveBufferedInterim.original || '';
-      nextInterim = true;
-    } else {
-      renderKey = 'sync:gap';
-      nextZh = '';
-      nextOrig = '';
-      nextInterim = false;
-    }
-
-    if (renderKey !== state.activeSubRenderKey) {
-      state.activeSubRenderKey = renderKey;
-      dom.subZh.classList.toggle('interim', nextInterim);
-      dom.subZh.textContent = nextZh;
-      dom.subOrig.textContent = nextOrig;
-      syncFloatingPip();
-    }
-
-    if (idx !== state.activeCueIndex) {
-      state.activeCueIndex = idx;
-      const prevEl = dom.transcriptList.querySelector('.cue-item.active');
-      if (prevEl) prevEl.classList.remove('active');
-      if (idx !== -1) {
-        const nextEl = dom.transcriptList.querySelector(`.cue-item[data-index="${idx}"]`);
-        if (nextEl) nextEl.classList.add('active');
-      }
-    }
-    return;
-  }
-
+  if (state.headlessMode) return;
   if (state.mode !== 'youtube' && state.mode !== 'local' && state.mode !== 'direct' && state.mode !== 'hls') {
     return;
   }
@@ -1801,21 +1335,15 @@ function syncSubtitleLoop() {
   const nowSec = getCurrentPlayerTime();
   const adjusted = nowSec + state.subtitleOffsetSec;
   const idx = findCueIndexAtTime(adjusted);
-  const isLocalRealtime = state.mode === 'local' && state.localTranslateMode === 'realtime' && !state.importedSubtitleLock;
-  const isLocalScout =
-    state.mode === 'local' &&
-    state.localTranslateMode === 'lookahead' &&
-    state.localLookAheadEngine === 'scout' &&
-    !state.importedSubtitleLock;
+  const isLocalScout = state.mode === 'local' && state.localLookAheadEngine === 'scout' && !state.importedSubtitleLock;
 
   if (isLocalScout && state.lookAheadScout) {
     state.lookAheadScout.updateMainTime(nowSec);
   }
-  if (state.mode === 'local' && !isLocalRealtime) {
+  if (state.mode === 'local') {
     updateLocalBufferBadge();
   }
 
-  // Build a deterministic render key so bottom subtitles ALWAYS update whenever cue, coverage, or status changes
   let renderKey = '';
   let nextZh = null;
   let nextOrig = null;
@@ -1841,8 +1369,8 @@ function syncSubtitleLoop() {
     } else if (state.localRealtimeEnabled) {
       const bucket = Math.floor(nowSec / 3);
       renderKey = `scout:buffering:${bucket}`;
-      nextZh = `⏳ 超前分身正在預譯 ${formatTime(nowSec)} 附近語音，數秒後即 0 延遲同步...`;
-      nextOrig = '（可稍微暫停 5 秒讓前段先緩衝，或繼續播放自動追上）';
+      nextZh = `⏳ 背景正在掃描翻譯 ${formatTime(nowSec)} 附近語音，數秒後即 0 延遲同步...`;
+      nextOrig = '（完成後將自動存雲端，下次開啟秒速套用）';
       nextInterim = true;
     } else {
       renderKey = 'scout:paused';
@@ -1850,12 +1378,12 @@ function syncSubtitleLoop() {
       nextOrig = '';
       nextInterim = false;
     }
-  } else if (!isLocalRealtime) {
+  } else {
     const curSeg = getSegmentAtTime(nowSec);
     if (curSeg && curSeg.status === 'active') {
       renderKey = `seg:active:${curSeg.index}`;
       nextZh = `⏳ AI 正在翻譯此段語音（${formatTime(curSeg.start)}–${formatTime(curSeg.end)}）...`;
-      nextOrig = '完成後字幕將自動同步顯示';
+      nextOrig = '完成後字幕將自動同步顯示並存至雲端';
       nextInterim = true;
     } else if (curSeg && curSeg.status === 'done') {
       renderKey = 'seg:done';
@@ -1875,12 +1403,10 @@ function syncSubtitleLoop() {
     dom.subZh.classList.toggle('interim', nextInterim);
     dom.subZh.textContent = nextZh;
     dom.subOrig.textContent = nextOrig;
-    syncFloatingPip();
   }
 
   if (idx !== state.activeCueIndex) {
     state.activeCueIndex = idx;
-    // Highlight active item in sidebar without rebuilding DOM
     const prevEl = dom.transcriptList.querySelector('.cue-item.active');
     if (prevEl) prevEl.classList.remove('active');
     if (idx !== -1) {
@@ -1892,7 +1418,6 @@ function syncSubtitleLoop() {
     }
   }
 
-  // Ensure upcoming chunks stay queued if user scrubbed ahead
   if (!state.importedSubtitleLock && !state.pretransPaused && !state.pretransRunning && state.segments.length > 0) {
     const nextIdx = pickNextSegmentToTranslate(nowSec);
     if (nextIdx !== -1) {
@@ -1902,14 +1427,13 @@ function syncSubtitleLoop() {
 }
 
 // ============================================================================
-// Progressive Background Pre-Translation Scheduler
+// Progressive Background Subtitle Generator Scheduler
 // ============================================================================
 
 function initSegments(durationSec, cachedDoneIndices = [], statusMap = null) {
   const chunkSec = Number(state.settings.chunkSec) || 45;
-  // Fast warm-start: Segment 0 is 25s (or chunkSec if smaller) so first synced subtitles appear in ~3s!
   const firstChunkSec = Math.min(25, chunkSec);
-  const effectiveDur = durationSec > 0 ? durationSec : firstChunkSec + chunkSec * 7;
+  const effectiveDur = durationSec > 0 ? durationSec : firstChunkSec + chunkSec * 5;
   const doneSet = new Set(cachedDoneIndices);
 
   state.segments = [];
@@ -1929,6 +1453,25 @@ function initSegments(durationSec, cachedDoneIndices = [], statusMap = null) {
     cursor = end;
     i++;
     if (end <= start) break;
+  }
+  renderSegmentTrack();
+  updateHeadlessWorkbenchUI();
+}
+
+function appendMoreUnknownDurationSegments(count = 4) {
+  const chunkSec = Number(state.settings.chunkSec) || 45;
+  const last = state.segments[state.segments.length - 1];
+  let cursor = last ? last.end : 0;
+  let idx = state.segments.length;
+  for (let k = 0; k < count && idx < MAX_AUTO_EXTEND_SEGMENTS; k++) {
+    state.segments.push({
+      index: idx,
+      start: cursor,
+      end: cursor + chunkSec,
+      status: 'pending',
+    });
+    cursor += chunkSec;
+    idx++;
   }
   renderSegmentTrack();
 }
@@ -1969,19 +1512,23 @@ function renderSegmentTrack() {
     pill.className = `seg-pill ${seg.status}`;
     const label =
       seg.status === 'done'
-        ? '已預譯'
+        ? '已完成'
         : seg.status === 'active'
           ? '翻譯中'
           : seg.status === 'error'
             ? '失敗（點擊重試）'
-            : '待預譯';
+            : '待翻譯';
     pill.title = `${formatTime(seg.start)}–${formatTime(seg.end)}：${label}`;
     pill.addEventListener('click', () => {
       if (seg.status === 'error') {
         seg.status = 'pending';
       }
-      seekPlayerTo(seg.start);
-      prioritizeChunkForTime(seg.start);
+      if (state.headlessMode) {
+        prioritizeChunkForTime(seg.start);
+      } else {
+        seekPlayerTo(seg.start);
+        prioritizeChunkForTime(seg.start);
+      }
     });
     frag.appendChild(pill);
   }
@@ -1993,9 +1540,11 @@ function pickNextSegmentToTranslate(playheadSec) {
   if (state.segments.length === 0 || state.importedSubtitleLock) return -1;
   const curSeg = getSegmentAtTime(playheadSec);
   const curIdx = curSeg ? curSeg.index : 0;
-  const mode = state.fullSubGenActive || state.settings.autoGenerateFullSub ? 'full' : state.settings.prefetchMode || 'ahead3';
+  const mode =
+    state.headlessMode || state.fullSubGenActive || state.settings.autoGenerateFullSub
+      ? 'full'
+      : state.settings.prefetchMode || 'full';
 
-  // Always prioritize current playhead chunk first!
   if (state.segments[curIdx] && state.segments[curIdx].status === 'pending') {
     return curIdx;
   }
@@ -2003,7 +1552,6 @@ function pickNextSegmentToTranslate(playheadSec) {
     return -1;
   }
 
-  // In full-subtitle mode, scan forward from playhead to end, then fill any earlier chunks [0..curIdx-1]
   const maxAhead = mode === 'full' ? state.segments.length : curIdx + 5;
   for (let i = curIdx + 1; i < Math.min(state.segments.length, maxAhead); i++) {
     if (state.segments[i].status === 'pending') return i;
@@ -2038,26 +1586,27 @@ function prioritizeChunkForTime(sec) {
 async function runPreTranslationLoop(token) {
   if (state.pretransRunning || state.importedSubtitleLock) return;
   if (!state.settings.apiKey) {
-    dom.pretransStatusText.textContent = '請先設定 Gemini API Key 以啟用自動翻譯字幕';
-    setStatus('error', '影片已就緒・請設定 Gemini API Key 開始翻譯');
+    dom.pretransStatusText.textContent = '請先設定 Gemini API Key 以自動產生中文字幕';
+    setStatus('error', '請先設定 Gemini API Key 以開始產生字幕');
     if (state.cues.length === 0) {
       dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '影片已就緒！點右上角 ⚙️ 貼上 Gemini API Key 或直接點「📥 匯入字幕」';
-      dom.subOrig.textContent = '（若已在「隨身口譯官」設定過金鑰，在 GitHub Pages 線上版會自動沿用）';
+      dom.subZh.textContent = '請點右上角 ⚙️ 貼上 Gemini API Key，或直接「📥 匯入字幕」';
+      dom.subOrig.textContent = '（若已在「隨身口譯官」設定過金鑰，會自動沿用）';
     }
     dom.apiKeyBanner.classList.remove('hidden');
     return;
   }
 
   state.pretransRunning = true;
-  if (state.settings.autoGenerateFullSub || state.settings.prefetchMode === 'full') {
+  if (state.headlessMode || state.settings.autoGenerateFullSub || state.settings.prefetchMode === 'full') {
     state.fullSubGenActive = true;
     state.subtitleSource = 'ai-generating';
   }
   const myRunId = ++state.pretransRunId;
   dom.pretransPauseBtn.classList.remove('hidden');
-  dom.retransChunkBtn.classList.remove('hidden');
+  if (!state.headlessMode) dom.retransChunkBtn.classList.remove('hidden');
   updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
 
   const updateActiveProgressText = () => {
     const activeSegs = state.segments.filter((s) => s.status === 'active');
@@ -2066,14 +1615,21 @@ async function runPreTranslationLoop(token) {
     const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
     if (activeSegs.length > 0) {
       const labels = activeSegs.map((s) => `#${s.index + 1} (${formatTime(s.start)}–${formatTime(s.end)})`).join('、');
-      const prefix = state.fullSubGenActive ? `✨ 自動產生完整字幕檔（${pct}%・${doneCount}/${totalCount}段）：` : '⚡ 並發預譯中：';
+      const prefix = state.headlessMode
+        ? `✨ 免播放背景產字幕（${pct}%・${doneCount}/${totalCount}段）：`
+        : state.fullSubGenActive
+          ? `✨ 自動產生完整字幕（${pct}%・${doneCount}/${totalCount}段）：`
+          : '⚡ 並發預譯中：';
       dom.pretransStatusText.textContent = `${prefix}${labels}...`;
       setStatus('working', `${prefix}${labels}`);
     }
     updateSubtitleSourceBadgeUI();
+    updateHeadlessWorkbenchUI();
   };
 
   let stopReasonFatal = false;
+  let endOfVideoReached = false;
+  let consecutiveEmptyUnknownDur = 0;
 
   const worker = async () => {
     while (
@@ -2081,10 +1637,26 @@ async function runPreTranslationLoop(token) {
       myRunId === state.pretransRunId &&
       !state.pretransPaused &&
       !state.importedSubtitleLock &&
-      !stopReasonFatal
+      !stopReasonFatal &&
+      !endOfVideoReached
     ) {
       const playhead = getCurrentPlayerTime();
-      const nextIdx = pickNextSegmentToTranslate(playhead);
+      let nextIdx = pickNextSegmentToTranslate(playhead);
+
+      // If YouTube video duration is still unknown (e.g., embed disabled in headless mode),
+      // keep extending segments until Gemini returns endOfVideo: true!
+      if (
+        nextIdx === -1 &&
+        state.mode === 'youtube' &&
+        state.duration <= 0 &&
+        !endOfVideoReached &&
+        state.segments.length < MAX_AUTO_EXTEND_SEGMENTS &&
+        state.segments.every((s) => s.status === 'done')
+      ) {
+        appendMoreUnknownDurationSegments(4);
+        nextIdx = pickNextSegmentToTranslate(playhead);
+      }
+
       if (nextIdx === -1) break;
 
       const seg = state.segments[nextIdx];
@@ -2111,7 +1683,7 @@ async function runPreTranslationLoop(token) {
             previousContext: state.lastTranslatedContext,
             signal: controller.signal,
           });
-        } else if (state.mode === 'local' && state.mp4Extractor) {
+        } else if ((state.mode === 'local' || state.mode === 'direct') && state.mp4Extractor) {
           const wavBase64 = await state.mp4Extractor.extractWavBase64(seg.start, overlapEnd);
           if (wavBase64 === null) {
             result = { endOfVideo: true, cues: [] };
@@ -2131,12 +1703,11 @@ async function runPreTranslationLoop(token) {
               signal: controller.signal,
             });
           }
-        } else if (state.mode === 'local' && state.decodedLocalAudio) {
+        } else if ((state.mode === 'local' || state.mode === 'direct') && state.decodedLocalAudio) {
           const wavBase64 = sliceLocalAudioToWavBase64(state.decodedLocalAudio, seg.start, overlapEnd);
           if (wavBase64 === null) {
             result = { endOfVideo: true, cues: [] };
           } else if (wavBase64 === '') {
-            // Pure silence segment -> skip API call cleanly ($0)
             result = { endOfVideo: false, detectedLanguage: '', cues: [] };
           } else {
             result = await translateAudioSegmentWithTimestamps({
@@ -2160,9 +1731,25 @@ async function runPreTranslationLoop(token) {
         if (token !== state.sessionToken || myRunId !== state.pretransRunId || state.importedSubtitleLock) break;
 
         if (result.endOfVideo) {
+          endOfVideoReached = true;
           state.segments = state.segments.slice(0, nextIdx);
+          if (state.duration <= 0 && nextIdx > 0) {
+            state.duration = state.segments[nextIdx - 1].end;
+          }
           renderSegmentTrack();
           break;
+        }
+
+        if (state.duration <= 0) {
+          if (!result.cues || result.cues.length === 0) {
+            consecutiveEmptyUnknownDur += 1;
+            if (consecutiveEmptyUnknownDur >= 3 && nextIdx >= 2) {
+              endOfVideoReached = true;
+              state.segments = state.segments.slice(0, nextIdx + 1);
+            }
+          } else {
+            consecutiveEmptyUnknownDur = 0;
+          }
         }
 
         if (result.detectedLanguage) {
@@ -2177,15 +1764,15 @@ async function runPreTranslationLoop(token) {
         renderSegmentTrack();
         updateLocalBufferBadge();
         updateSubtitleSourceBadgeUI();
+        updateHeadlessWorkbenchUI();
 
-        // Periodic checkpoint to Google Drive every 4 completed segments so partial work is never lost!
+        // Periodic checkpoint to Google Drive every 4 completed segments
         state.segsSinceCloudSync += 1;
         if (state.segsSinceCloudSync >= 4 && isCloudConfigured(state.settings)) {
           state.segsSinceCloudSync = 0;
           syncCurrentSubtitlesToCloud({ complete: false, silent: true });
         }
 
-        // Immediately refresh current subtitle display
         state.activeCueIndex = -1;
         state.activeSubRenderKey = '';
         syncSubtitleLoop();
@@ -2211,6 +1798,7 @@ async function runPreTranslationLoop(token) {
           state.pretransPaused = true;
           abortAllPretransControllers();
           updatePauseButtonUI();
+          updateHeadlessWorkbenchUI();
           break;
         }
       } finally {
@@ -2220,7 +1808,8 @@ async function runPreTranslationLoop(token) {
   };
 
   try {
-    const isFull = state.fullSubGenActive || state.settings.autoGenerateFullSub || state.settings.prefetchMode === 'full';
+    const isFull =
+      state.headlessMode || state.fullSubGenActive || state.settings.autoGenerateFullSub || state.settings.prefetchMode === 'full';
     const workerCount = !isFull && state.settings.prefetchMode === 'manual' ? 1 : MAX_PRETRANS_CONCURRENCY;
     const workers = [];
     for (let w = 0; w < workerCount; w++) {
@@ -2237,53 +1826,61 @@ async function runPreTranslationLoop(token) {
     ) {
       const allDone = state.segments.length > 0 && state.segments.every((s) => s.status === 'done');
       if (allDone) {
+        if (state.duration <= 0 && state.cues.length > 0) {
+          state.duration = state.cues[state.cues.length - 1].end;
+        }
         state.fullSubGenActive = false;
         state.importedSubtitleLock = true;
         state.subtitleSource = isCloudConfigured(state.settings) ? 'cloud-complete' : 'local-complete';
         dom.pretransStatusText.textContent = isCloudConfigured(state.settings)
-          ? '✅ 完整字幕檔產生完成並已自動同步至雲端！之後開啟將自動匯入、免再生成'
-          : '✅ 全片完整字幕檔產生完成！可點「⬇ .SRT」下載，或設定 Google Drive 自動存雲端';
-        setStatus('ready', `✅ 完整字幕已就緒（共 ${state.cues.length} 句・免即時生成）`);
+          ? '✅ 完整字幕產生完成並已自動上傳至 Google Drive！下次播放將自動媒合套用'
+          : '✅ 全片完整字幕產生完成！可點「⬇ .SRT」下載，或設定 Google Drive 自動存雲端';
+        setStatus('ready', `✅ 完整字幕已就緒（共 ${state.cues.length} 句・已存雲端）`);
         saveSubtitleCache({ complete: true, syncCloud: true });
         if (isCloudConfigured(state.settings)) {
-          showToast(`🎉 完整字幕檔產生完成（${state.cues.length} 句），已自動存至 Google Drive 雲端！`, 5000);
+          showToast(`🎉 完整中文字幕產生完成（${state.cues.length} 句），已自動上傳雲端並綁定！`, 5000);
         } else {
-          showToast(`🎉 完整字幕檔產生完成（${state.cues.length} 句），之後開啟本影片將直接載入！`, 4500);
+          showToast(`🎉 完整中文字幕產生完成（${state.cues.length} 句），之後開啟本影片將直接套用！`, 4500);
         }
       } else if (state.segments.length > 0) {
         const doneCount = state.segments.filter((s) => s.status === 'done').length;
-        dom.pretransStatusText.textContent = '✅ 目前區段已預譯完成（繼續播放將自動往後並發預譯）';
+        dom.pretransStatusText.textContent = '✅ 目前區段已預譯完成（繼續播放將自動往後翻譯）';
         setStatus('ready', `已預譯 ${doneCount}/${state.segments.length} 段（0 延遲同步中）`);
       }
       updateLocalBufferBadge();
       updateSubtitleSourceBadgeUI();
+      updateHeadlessWorkbenchUI();
     }
   } finally {
-    if (state.pretransRunId === myRunId) {
+    if (myRunId === state.pretransRunId) {
       state.pretransRunning = false;
       updateSubtitleSourceBadgeUI();
+      updateHeadlessWorkbenchUI();
     }
   }
 }
 
 function updatePauseButtonUI() {
-  dom.pretransPauseBtn.textContent = state.pretransPaused ? '▶ 繼續預譯' : '⏸ 暫停預譯';
+  dom.pretransPauseBtn.textContent = state.pretransPaused ? '▶ 繼續' : '⏸ 暫停';
   dom.pretransPauseBtn.classList.toggle('active', state.pretransPaused);
+  if (dom.headlessPauseBtn && state.headlessMode) {
+    dom.headlessPauseBtn.textContent = state.pretransPaused ? '▶ 繼續產生' : '⏸ 暫停產生';
+  }
 }
 
 // ============================================================================
-// Player Lifecycle & Mode Switching
+// Video Mounting: YouTube (Playback & Headless), Direct URL, Embed, Local File
 // ============================================================================
 
 function resetCurrentSession() {
   state.sessionToken += 1;
+  state.pretransRunId += 1;
   abortAllPretransControllers();
   state.pretransRunning = false;
   state.pretransPaused = false;
-  updatePauseButtonUI();
-
+  state.headlessMode = false;
+  state.pendingCloudSync = null;
   stopLocalLookAheadPipeline();
-  stopTabCaptureInternal();
 
   if (state.hlsInstance) {
     try {
@@ -2308,6 +1905,7 @@ function resetCurrentSession() {
     }
     state.mp4Extractor = null;
   }
+
   state.localFile = null;
   state.localIsAudioOnly = false;
   state.decodedLocalAudio = null;
@@ -2315,8 +1913,6 @@ function resetCurrentSession() {
   state.lookAheadCoveredRanges = [];
   state.lookAheadScoutSec = 0;
   state.lookAheadLeadPaused = false;
-  state.liveStreamSeq = 0;
-  state.liveLatestDisplayedSeq = 0;
   state.mediaIdentity = null;
   state.subtitleSource = 'none';
   state.importedSubtitleLock = false;
@@ -2325,6 +1921,7 @@ function resetCurrentSession() {
   state.cloudSyncInFlight = false;
   state.scoutSlicesSinceCloudSync = 0;
   state.segsSinceCloudSync = 0;
+  state.ytMountedForVideoId = '';
 
   if (state.ytPlayer && state.ytReady) {
     try {
@@ -2341,17 +1938,15 @@ function resetCurrentSession() {
   dom.embedIframe.src = 'about:blank';
 
   dom.emptyStage.classList.add('hidden');
+  dom.headlessSubStage.classList.add('hidden');
   dom.ytPlayerHost.classList.add('hidden');
   dom.audioFileBackdrop.classList.add('hidden');
   dom.audioDisc.classList.remove('playing');
   dom.nativeVideo.classList.add('hidden');
   dom.embedIframe.classList.add('hidden');
-  dom.captureStage.classList.add('hidden');
   dom.webpageFallback.classList.add('hidden');
-  dom.captureToolbar.classList.add('hidden');
   dom.localMediaToolbar.classList.add('hidden');
   dom.localBufferBadge.classList.add('hidden');
-  dom.localAudioMeterFill.style.width = '0%';
   dom.pretransBarWrap.classList.add('hidden');
   dom.pretransPauseBtn.classList.add('hidden');
   dom.retransChunkBtn.classList.add('hidden');
@@ -2403,7 +1998,7 @@ async function fetchYouTubeTitle(canonicalUrl) {
   }
 }
 
-async function loadFromUrl(rawInput, { providedTitle = '' } = {}) {
+async function loadFromUrl(rawInput, { providedTitle = '', headless = false } = {}) {
   const parsed = parseVideoSource(rawInput);
   if (parsed.type === 'empty' || parsed.type === 'invalid') {
     showToast(parsed.error);
@@ -2412,81 +2007,133 @@ async function loadFromUrl(rawInput, { providedTitle = '' } = {}) {
 
   resetCurrentSession();
   state.source = parsed;
+  state.headlessMode = Boolean(headless && (parsed.type === 'youtube' || parsed.type === 'direct'));
   dom.stageMeta.classList.remove('hidden');
   dom.toggleTranscriptBtn.classList.remove('hidden');
-  dom.platformBadge.textContent = parsed.platformLabel;
+  dom.platformBadge.textContent = state.headlessMode ? `✨ ${parsed.platformLabel}（免播放產字幕）` : parsed.platformLabel;
   dom.videoTitle.textContent = providedTitle || parsed.canonicalUrl;
 
   if (parsed.type === 'youtube') {
-    await mountYouTubePlayer(parsed, providedTitle);
+    await mountYouTubeSource(parsed, providedTitle, { headless: state.headlessMode });
     return;
   }
 
   if (parsed.type === 'direct' || parsed.type === 'hls') {
-    await mountDirectOrHlsVideo(parsed);
+    await mountDirectOrHlsVideo(parsed, { headless: state.headlessMode });
     return;
   }
+
+  // Embed (Vimeo / Bilibili / NicoNico / Dailymotion) or Protected Webpage (e.g. missav.ai)
+  const myToken = state.sessionToken;
+  const webIdentity = await computeUrlMediaIdentity(parsed, state.settings.targetLang);
+  if (myToken !== state.sessionToken) return;
+  state.mediaIdentity = webIdentity;
+  state.cacheKey = webIdentity.mediaKey;
 
   if (parsed.type === 'embed') {
     state.mode = 'embed';
     dom.embedIframe.src = parsed.embedUrl;
     dom.embedIframe.classList.remove('hidden');
-    dom.subZh.textContent = `已鎖定 ${parsed.platformLabel} 主影片！`;
-    dom.subOrig.textContent = '此平台受瀏覽器跨域限制無法直接抽音，請點上方「🖥️ 擷取 Chrome 分頁即時翻」（選目前分頁並勾選音訊）即可開始即時中文字幕！';
-    setStatus('ready', `已載入 ${parsed.platformLabel} 主影片（可搭配分頁擷取即時翻譯）`);
+    setStatus('working', `☁️ 正在比對 ${parsed.platformLabel} 雲端字幕庫...`);
+  } else {
+    state.mode = 'webpage';
+    dom.webpageFallback.classList.remove('hidden');
+    dom.openOriginalPageLink.href = parsed.url;
+    dom.webpageFallbackIcon.textContent = '🔒';
+    dom.webpageFallbackTitle.textContent = `${parsed.platformLabel} 受跨域／防爬蟲保護，無法免播放背景抽音`;
+    dom.webpageFallbackDesc.textContent =
+      '純網頁無法在背景讀取此網站的受保護串流來自動產生字幕；但系統會自動比對 Google Drive 雲端字幕庫，也可匯入現成 .SRT 字幕檔綁定此網址存至雲端。';
+    setStatus('working', `☁️ 正在比對 ${parsed.platformLabel} 雲端字幕庫...`);
+  }
+
+  // Always auto-match Cloud Subtitle Vault & IndexedDB!
+  if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
+    const pending = state.pendingImportedSub;
+    state.pendingImportedSub = null;
+    applyImportedOrMatchedSubtitles({
+      cues: pending.cues,
+      source: 'imported',
+      label: pending.label,
+      syncToCloud: isCloudConfigured(state.settings),
+    });
     return;
   }
 
-  // Generic webpage -> check cloud subtitle vault for URL + guide to 2-step Floating Subtitle Bar!
-  state.mode = 'webpage';
-  state.captureSourceUrl = parsed.url;
-  const webIdentity = await computeUrlMediaIdentity(parsed, state.settings.targetLang);
-  state.mediaIdentity = webIdentity;
-  state.cacheKey = webIdentity.mediaKey;
+  const matched = await lookupBestCachedSubtitle(webIdentity);
+  if (myToken !== state.sessionToken) return;
+  if (matched && matched.cues.length > 0) {
+    applyImportedOrMatchedSubtitles({
+      cues: matched.cues,
+      source: matched.from === 'cloud' ? 'cloud-complete' : 'local-complete',
+      detectedLang: matched.detectedLang,
+      duration: matched.duration,
+      syncToCloud: Boolean(matched.needsCloudUpload),
+    });
+    if (state.mode === 'webpage') {
+      dom.webpageFallbackIcon.textContent = '☁️';
+      dom.webpageFallbackTitle.textContent = `已從雲端自動媒合到 ${matched.cues.length} 句中文字幕！`;
+      dom.webpageFallbackDesc.textContent =
+        '完整雙語字幕已載入右側時間軸（可搜尋、複製或匯出 .SRT）；若想直接在播放器內同步觀看，可讀取對應本機影音檔。';
+    }
+    return;
+  }
 
-  dom.webpageFallback.classList.remove('hidden');
-  dom.openOriginalPageLink.href = parsed.url;
-  dom.webpageFallbackDesc.textContent = `此網站（${parsed.platformLabel}）禁止外部嵌入，且切換分頁時常會自動暫停。改用「📺 3 秒同步緩衝劇院」可自動把原分頁靜音、畫面與聲音緩衝 3 秒，讓 AI 提前翻完、實現真正 0.0 秒精準對嘴！`;
-  dom.subZh.textContent = '點上方「📺 開啟原網頁＋3 秒對嘴劇院」，享受 0.0 秒精準對嘴中文字幕！';
-  dom.subOrig.textContent = '原網頁留在後方絕不自動暫停；劇院內隨時可一鍵切回輕量字幕條或切換 AI 模型';
-  setStatus('ready', `已準備 3 秒對嘴同步劇院：${parsed.platformLabel}`);
-
-  // Auto-match Cloud Subtitle Vault in case this URL already has saved subtitles
-  lookupBestCachedSubtitle(webIdentity).then((matched) => {
-    if (!matched || matched.cues.length === 0 || state.mode !== 'webpage') return;
-    state.cues = matched.cues;
-    renderTranscriptList();
-    updateSubtitleSourceBadgeUI();
-    showToast(`☁️ 此網址在雲端已有 ${matched.cues.length} 句歷史字幕紀錄（列於右側時間軸，可隨時匯出 .SRT）`, 4800);
-  });
+  if (state.mode === 'embed') {
+    dom.subZh.textContent = `已載入 ${parsed.platformLabel} 主影片（雲端尚無對應字幕）`;
+    dom.subOrig.textContent = '此平台無法在背景直接抽音，可點「📥 匯入字幕」綁定此網址並自動存至雲端';
+    setStatus('ready', `已載入 ${parsed.platformLabel}（可匯入字幕並綁定存雲端）`);
+  } else {
+    dom.subZh.textContent = '此網站受保護無法免播放抽音；支援「📥 匯入字幕存雲端」或改用 YouTube／本機影音檔';
+    dom.subOrig.textContent = 'YouTube 網址、直連 .mp4/.mp3 網址與本機影音檔皆支援免播放自動產字幕並存雲端';
+    setStatus('ready', `雲端尚無 ${parsed.platformLabel} 字幕（可匯入 .SRT 綁定存雲端）`);
+  }
+  updateSubtitleSourceBadgeUI();
 }
 
-async function mountYouTubePlayer(parsed, providedTitle) {
+async function mountYouTubeSource(parsed, providedTitle, { headless = false } = {}) {
   const myToken = state.sessionToken;
   state.mode = 'youtube';
+  state.headlessMode = Boolean(headless);
+
   const identity = await computeUrlMediaIdentity(parsed, state.settings.targetLang);
   if (myToken !== state.sessionToken) return;
   state.mediaIdentity = identity;
   state.cacheKey = identity.mediaKey;
-  dom.ytPlayerHost.classList.remove('hidden');
 
-  setStatus('working', isCloudConfigured(state.settings) ? '☁️ 正在比對雲端字幕庫與載入 YouTube 主影片...' : '正在載入 YouTube 主影片...');
+  if (state.headlessMode) {
+    dom.headlessSubStage.classList.remove('hidden');
+    dom.ytPlayerHost.classList.add('hidden');
+  } else {
+    dom.headlessSubStage.classList.add('hidden');
+    dom.ytPlayerHost.classList.remove('hidden');
+  }
+
+  setStatus(
+    'working',
+    isCloudConfigured(state.settings)
+      ? '☁️ 正在比對雲端字幕庫（免重複翻譯）...'
+      : state.headlessMode
+        ? '✨ 準備免播放背景產生完整字幕...'
+        : '正在載入 YouTube 影片...'
+  );
   dom.subZh.classList.add('interim');
   dom.subZh.textContent = isCloudConfigured(state.settings)
-    ? '☁️ 正在比對 Google Drive 雲端字幕庫...'
-    : '正在載入影片與準備 AI 字幕翻譯...';
+    ? '☁️ 正在自動比對 Google Drive 雲端字幕庫...'
+    : '⏳ 正在準備產生繁體中文字幕...';
   dom.subOrig.textContent = '';
   updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
 
   if (!providedTitle) {
     fetchYouTubeTitle(parsed.canonicalUrl).then((t) => {
       if (t && state.source?.videoId === parsed.videoId) {
         dom.videoTitle.textContent = t;
+        updateHeadlessWorkbenchUI();
       }
     });
   }
 
-  // 1. If user pre-imported a .srt before pasting URL, attach it directly & skip AI!
+  // Step 1: Check pre-imported .srt or auto-match Cloud Subtitle Vault + IndexedDB!
   let matchedComplete = false;
   if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
     const pending = state.pendingImportedSub;
@@ -2499,7 +2146,6 @@ async function mountYouTubePlayer(parsed, providedTitle) {
       syncToCloud: isCloudConfigured(state.settings),
     });
   } else {
-    // Auto-match against Cloud Subtitle Vault + IndexedDB local cache!
     const matched = await lookupBestCachedSubtitle(identity, `yt_${parsed.videoId}_${state.settings.targetLang}`);
     if (myToken !== state.sessionToken) return;
 
@@ -2522,14 +2168,89 @@ async function mountYouTubePlayer(parsed, providedTitle) {
         renderTranscriptList();
         showToast(
           matched.from === 'cloud'
-            ? `☁️ 已載入雲端部分字幕（${state.cues.length} 句），將自動接續補完剩餘段落`
-            : `⚡ 已載入本機部分字幕（${state.cues.length} 句），將自動接續補完剩餘段落`,
+            ? `☁️ 已從雲端接續進度（${state.cues.length} 句），自動補完剩餘段落`
+            : `⚡ 已從本機接續進度（${state.cues.length} 句），自動補完剩餘段落`,
           3600
         );
       }
     }
   }
 
+  // Step 2: Headless mode -> start background generation IMMEDIATELY without playing the video!
+  if (state.headlessMode) {
+    if (!matchedComplete) {
+      if (state.segments.length === 0) initSegments(state.duration, []);
+      state.fullSubGenActive = true;
+      runPreTranslationLoop(myToken);
+      // Silently probe exact duration in background (NEVER calls playVideo!) so % progress is exact
+      probeYouTubeDurationSilently(parsed.videoId, myToken);
+    }
+    updateHeadlessWorkbenchUI();
+    return;
+  }
+
+  // Step 3: Playback mode -> mount YouTube player cleanly
+  await mountYouTubeIframePlayer(parsed, myToken, { matchedComplete, providedTitle });
+}
+
+async function probeYouTubeDurationSilently(videoId, myToken) {
+  try {
+    const YT = await ensureYouTubeIframeAPI();
+    if (myToken !== state.sessionToken || !state.headlessMode || state.duration > 0) return;
+
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none;';
+    const inner = document.createElement('div');
+    host.appendChild(inner);
+    document.body.appendChild(host);
+
+    let probePlayer = null;
+    const cleanup = () => {
+      try {
+        probePlayer?.destroy?.();
+      } catch {
+        // ignore
+      }
+      host.remove();
+    };
+
+    const timer = setTimeout(cleanup, 9000);
+    probePlayer = new YT.Player(inner, {
+      width: '2',
+      height: '2',
+      videoId,
+      playerVars: { autoplay: 0, controls: 0, rel: 0 },
+      events: {
+        onReady: (ev) => {
+          clearTimeout(timer);
+          if (myToken === state.sessionToken) {
+            const d = Number(ev.target.getDuration?.()) || 0;
+            const t = ev.target.getVideoData?.()?.title;
+            if (t && dom.videoTitle.textContent.startsWith('http')) {
+              dom.videoTitle.textContent = t;
+            }
+            if (d > 0 && Math.abs(d - state.duration) > 3) {
+              state.duration = d;
+              if (!state.importedSubtitleLock) {
+                rebuildSegmentsPreservingDone();
+              }
+            }
+            updateHeadlessWorkbenchUI();
+          }
+          cleanup();
+        },
+        onError: () => {
+          clearTimeout(timer);
+          cleanup();
+        },
+      },
+    });
+  } catch {
+    // Non-fatal: auto-extend segments handles unknown duration cleanly until endOfVideo!
+  }
+}
+
+async function mountYouTubeIframePlayer(parsed, myToken, { matchedComplete = false, providedTitle = '', seekToSec = null } = {}) {
   try {
     const YT = await ensureYouTubeIframeAPI();
     if (myToken !== state.sessionToken) return;
@@ -2537,6 +2258,14 @@ async function mountYouTubePlayer(parsed, providedTitle) {
     const onPlayerReady = (durSec) => {
       if (myToken !== state.sessionToken) return;
       if (durSec > 0) state.duration = durSec;
+      if (typeof seekToSec === 'number' && seekToSec > 0 && state.ytPlayer) {
+        try {
+          state.ytPlayer.seekTo(seekToSec, true);
+          state.ytPlayer.playVideo();
+        } catch {
+          // ignore
+        }
+      }
       if (state.importedSubtitleLock || matchedComplete) {
         updateSubtitleSourceBadgeUI();
         return;
@@ -2550,9 +2279,10 @@ async function mountYouTubePlayer(parsed, providedTitle) {
     };
 
     if (state.ytPlayer && state.ytReady) {
-      state.ytPlayer.loadVideoById({
+      state.ytMountedForVideoId = parsed.videoId;
+      state.ytPlayer.cueVideoById({
         videoId: parsed.videoId,
-        startSeconds: parsed.startTime || 0,
+        startSeconds: typeof seekToSec === 'number' ? seekToSec : parsed.startTime || 0,
       });
       setTimeout(() => {
         if (myToken !== state.sessionToken) return;
@@ -2562,16 +2292,17 @@ async function mountYouTubePlayer(parsed, providedTitle) {
     } else {
       dom.ytPlayerHost.innerHTML = '<div id="ytInnerPlayer"></div>';
       state.ytReady = false;
+      state.ytMountedForVideoId = parsed.videoId;
       state.ytPlayer = new YT.Player('ytInnerPlayer', {
         width: '100%',
         height: '100%',
         videoId: parsed.videoId,
         playerVars: {
-          autoplay: 0,
+          autoplay: typeof seekToSec === 'number' ? 1 : 0,
           rel: 0,
           modestbranding: 1,
           playsinline: 1,
-          start: parsed.startTime || 0,
+          start: Math.floor(typeof seekToSec === 'number' ? seekToSec : parsed.startTime || 0),
         },
         events: {
           onReady: (ev) => {
@@ -2588,7 +2319,7 @@ async function mountYouTubePlayer(parsed, providedTitle) {
             onPlayerReady(d);
           },
           onError: (ev) => {
-            showToast(`YouTube 播放器回報錯誤（代碼 ${ev.data}），若該片禁止嵌入可改用「擷取分頁」`, 5000);
+            showToast(`YouTube 播放器回報錯誤（代碼 ${ev.data}），仍可使用「✨ 產生字幕存雲端」背景產生字幕！`, 5000);
           },
         },
       });
@@ -2599,37 +2330,78 @@ async function mountYouTubePlayer(parsed, providedTitle) {
   }
 }
 
-async function mountDirectOrHlsVideo(parsed) {
+async function switchHeadlessToPlayback(seekToSec = null) {
+  if (!state.headlessMode || !state.source) return;
+  state.headlessMode = false;
+  dom.headlessSubStage.classList.add('hidden');
+  dom.platformBadge.textContent = state.source.platformLabel;
+  updateSubtitleSourceBadgeUI();
+
+  if (state.mode === 'youtube') {
+    dom.ytPlayerHost.classList.remove('hidden');
+    if (state.ytMountedForVideoId !== state.source.videoId) {
+      await mountYouTubeIframePlayer(state.source, state.sessionToken, {
+        matchedComplete: state.importedSubtitleLock,
+        providedTitle: dom.videoTitle.textContent,
+        seekToSec,
+      });
+    } else if (typeof seekToSec === 'number') {
+      seekPlayerTo(seekToSec);
+    }
+  } else if (state.mode === 'direct') {
+    dom.nativeVideo.classList.remove('hidden');
+    if (!dom.nativeVideo.src) {
+      dom.nativeVideo.src = state.source.url;
+    }
+    if (typeof seekToSec === 'number') {
+      dom.nativeVideo.currentTime = seekToSec;
+    }
+    dom.nativeVideo.play().catch(() => {});
+  }
+  syncSubtitleLoop();
+}
+
+async function mountDirectOrHlsVideo(parsed, { headless = false } = {}) {
   const myToken = state.sessionToken;
   state.mode = parsed.type;
+  state.headlessMode = Boolean(headless && parsed.type === 'direct');
+
   const identity = await computeUrlMediaIdentity(parsed, state.settings.targetLang);
   if (myToken !== state.sessionToken) return;
   state.mediaIdentity = identity;
   state.cacheKey = identity.mediaKey;
-  dom.nativeVideo.classList.remove('hidden');
 
-  if (parsed.type === 'hls') {
-    if (dom.nativeVideo.canPlayType('application/vnd.apple.mpegurl')) {
-      dom.nativeVideo.src = parsed.url;
-    } else {
-      try {
-        await loadScriptOnce('https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js');
-        if (window.Hls && window.Hls.isSupported()) {
-          const hls = new window.Hls();
-          hls.loadSource(parsed.url);
-          hls.attachMedia(dom.nativeVideo);
-          state.hlsInstance = hls;
-        } else {
-          showToast('此瀏覽器不支援 HLS 播放');
-        }
-      } catch {
-        showToast('無法載入 HLS 串流解碼器');
-      }
-    }
+  if (state.headlessMode) {
+    dom.headlessSubStage.classList.remove('hidden');
+    dom.nativeVideo.classList.add('hidden');
+    updateHeadlessWorkbenchUI();
   } else {
-    dom.nativeVideo.src = parsed.url;
+    dom.headlessSubStage.classList.add('hidden');
+    dom.nativeVideo.classList.remove('hidden');
+    if (parsed.type === 'hls') {
+      if (dom.nativeVideo.canPlayType('application/vnd.apple.mpegurl')) {
+        dom.nativeVideo.src = parsed.url;
+      } else {
+        try {
+          await loadScriptOnce('https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js');
+          if (window.Hls && window.Hls.isSupported()) {
+            const hls = new window.Hls();
+            hls.loadSource(parsed.url);
+            hls.attachMedia(dom.nativeVideo);
+            state.hlsInstance = hls;
+          } else {
+            showToast('此瀏覽器不支援 HLS 播放');
+          }
+        } catch {
+          showToast('無法載入 HLS 串流解碼器');
+        }
+      }
+    } else {
+      dom.nativeVideo.src = parsed.url;
+    }
   }
 
+  // Step 1: Pre-imported .srt or Cloud Auto-Match!
   if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
     const pending = state.pendingImportedSub;
     state.pendingImportedSub = null;
@@ -2644,7 +2416,7 @@ async function mountDirectOrHlsVideo(parsed) {
 
   const matched = await lookupBestCachedSubtitle(identity);
   if (myToken !== state.sessionToken) return;
-  if (matched && matched.cues.length > 0) {
+  if (matched && matched.cues.length > 0 && matched.complete) {
     applyImportedOrMatchedSubtitles({
       cues: matched.cues,
       source: matched.from === 'cloud' ? 'cloud-complete' : 'local-complete',
@@ -2655,11 +2427,117 @@ async function mountDirectOrHlsVideo(parsed) {
     return;
   }
 
-  dom.subZh.textContent = '影片已就緒！可直接「📥 匯入字幕」或點擊「🖥️ 擷取分頁即時翻」上中文字幕';
-  dom.subOrig.textContent = '（若要自動產生完整字幕檔並存雲端，建議使用 YouTube 網址或「📁 讀取影音檔」）';
+  // Step 2: Direct media file (.mp4 / .webm / .mp3 / .m4a / .wav / .ogg) -> auto-generate background subtitles!
+  if (parsed.type === 'direct' && (state.headlessMode || state.settings.autoGenerateFullSub)) {
+    await startDirectUrlSubtitleGeneration(parsed, myToken);
+    return;
+  }
+
+  dom.subZh.textContent = '影片已就緒！可點「✨ 產生完整字幕」或「📥 匯入字幕」並存雲端';
+  dom.subOrig.textContent = '下次載入同網址時將自動從 Google Drive 套用已存字幕';
   setStatus('ready', `已載入 ${parsed.platformLabel}`);
   updateSubtitleSourceBadgeUI();
 }
+
+async function startDirectUrlSubtitleGeneration(parsed, myToken) {
+  if (!state.settings.apiKey) {
+    dom.apiKeyBanner.classList.remove('hidden');
+    setStatus('error', '請先設定 Gemini API Key 以產生字幕');
+    return;
+  }
+
+  state.fullSubGenActive = true;
+  state.subtitleSource = 'ai-generating';
+  updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
+
+  setStatus('working', '✨ 正在背景分析直連影音網址並產生中文字幕...');
+  dom.subZh.classList.add('interim');
+  dom.subZh.textContent = '⏳ 正在背景讀取直連影音並自動產生繁體中文字幕（完成自動存雲端）...';
+  dom.subOrig.textContent = '';
+
+  // Strategy A: Try CORS browser fetch -> fast local audio decode + chunked parallel translation (supports ANY length up to 120MB)
+  try {
+    const resp = await fetch(parsed.url);
+    if (myToken !== state.sessionToken) return;
+    if (resp.ok) {
+      const contentLen = Number(resp.headers.get('content-length')) || 0;
+      if (contentLen === 0 || contentLen <= LOCAL_MEMORY_DECODE_AUTO_CAP) {
+        const blob = await resp.blob();
+        if (myToken !== state.sessionToken) return;
+        if (blob.size > 0 && blob.size <= LOCAL_MEMORY_DECODE_AUTO_CAP) {
+          const decoded = await decodeLocalMediaAudio(blob, LOCAL_MEMORY_DECODE_AUTO_CAP);
+          if (myToken !== state.sessionToken) return;
+          state.decodedLocalAudio = decoded;
+          state.duration = decoded.duration;
+          initSegments(state.duration, []);
+          state.pretransPaused = false;
+          runPreTranslationLoop(myToken);
+          return;
+        }
+      }
+    }
+  } catch {
+    // CORS blocked browser fetch -> fall through cleanly to Strategy B (Gemini server-side HTTPS URL fetch!)
+  }
+
+  // Strategy B: Gemini Interactions API server-side external HTTPS URL retrieval (bypasses browser CORS!)
+  try {
+    setStatus('working', '🌐 透過 Gemini 雲端直讀影音網址產生完整中文字幕中...');
+    if (state.headlessMode) {
+      dom.headlessStats.textContent = '🌐 正在由 Gemini 雲端直接解析影音並產生完整中文字幕（免播放）...';
+      dom.headlessProgressFill.style.width = '35%';
+      dom.headlessProgressPct.textContent = '35%';
+    }
+    const res = await translateDirectMediaUrl({
+      apiKey: state.settings.apiKey,
+      model: state.settings.model,
+      mediaUrl: parsed.url,
+      durationSec: state.duration || 0,
+      targetLang: state.settings.targetLang,
+      glossary: state.settings.glossary,
+    });
+    if (myToken !== state.sessionToken) return;
+
+    if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
+    if (res.inferredDuration > 0) state.duration = res.inferredDuration;
+    state.cues = res.cues || [];
+    state.fullSubGenActive = false;
+    state.importedSubtitleLock = true;
+    state.subtitleSource = isCloudConfigured(state.settings) ? 'cloud-complete' : 'local-complete';
+    renderTranscriptList();
+    saveSubtitleCache({ complete: true, syncCloud: true });
+    updateSubtitleSourceBadgeUI();
+    updateHeadlessWorkbenchUI();
+    syncSubtitleLoop();
+    setStatus('ready', `✅ 直連影音字幕產生完成（${state.cues.length} 句・已存雲端）`);
+    showToast(
+      isCloudConfigured(state.settings)
+        ? `🎉 已完成直連網址字幕（${state.cues.length} 句）並自動存至 Google Drive！`
+        : `🎉 已完成直連網址字幕（${state.cues.length} 句）！`,
+      5000
+    );
+  } catch (err) {
+    if (myToken !== state.sessionToken) return;
+    state.fullSubGenActive = false;
+    state.subtitleSource = 'none';
+    const msg = redactSecrets(err.message || '無法直接讀取此直連網址');
+    setStatus('error', `直連網址產字幕失敗：${msg}`);
+    dom.subZh.classList.remove('interim');
+    dom.subZh.textContent = `⚠️ 無法背景讀取此網址（可能受權限或 15MB 限制）：${msg}`;
+    dom.subOrig.textContent = '建議改用 YouTube 網址、或先用「📁 讀取影音檔」／「📥 匯入字幕」綁定雲端';
+    if (state.headlessMode) {
+      dom.headlessModePill.textContent = '⚠️ 無法背景讀取此直連網址';
+      dom.headlessStats.textContent = msg;
+      dom.headlessPreviewZh.textContent = '此直連檔案可能需登入或超過雲端直讀上限，建議改用 YouTube 網址或本機影音檔。';
+    }
+    updateSubtitleSourceBadgeUI();
+  }
+}
+
+// ============================================================================
+// Local Video/Audio File (Zero-RAM MP4 / Memory Decode / Scout 0s Sync)
+// ============================================================================
 
 function isAudioOnlyFilename(file) {
   if (!file) return false;
@@ -2675,66 +2553,37 @@ function updateLocalAudioStageUI(isAudioOnly) {
 }
 
 function updateLocalToolbarUI() {
-  const mode = state.localTranslateMode;
-  const isRealtime = mode === 'realtime';
-  const isLookAhead = mode === 'lookahead';
-
-  dom.localTranslateModeSelect.value = mode;
-  dom.localLiveEngineSelect.value = state.settings.liveEngine || 'vad';
-  dom.localLiveEngineSelect.classList.toggle('hidden', !isRealtime);
-  dom.localRealtimeToggleBtn.classList.toggle('hidden', mode === 'pretranslate');
+  if (state.mode !== 'local') return;
   dom.localRealtimeToggleBtn.classList.toggle('active', state.localRealtimeEnabled);
+  dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '⏸ 暫停產生' : '▶ 繼續產生';
 
-  if (isLookAhead) {
-    dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '🚀 超前預譯：開' : '⏸ 超前預譯：關';
-  } else {
-    dom.localRealtimeToggleBtn.textContent = state.localRealtimeEnabled ? '🎙️ 即時翻譯：開' : '⏸ 即時翻譯：關';
-  }
-
-  const isPlaying = !dom.nativeVideo.paused && !dom.nativeVideo.ended;
   if (state.importedSubtitleLock) {
     dom.localLiveDot.classList.add('paused');
     dom.localModeLabel.textContent =
       state.subtitleSource === 'cloud-complete'
-        ? '☁️ 已自動匯入雲端完整字幕（免即時生成・$0 費用）'
+        ? '☁️ 已自動套用雲端完整字幕（0 延遲・$0 費用）'
         : state.subtitleSource === 'imported'
-          ? '📥 已匯入外掛字幕檔（免即時生成・$0 費用）'
-          : '✅ 完整字幕已就緒（免即時生成・$0 費用）';
+          ? '📥 已匯入字幕檔（0 延遲・$0 費用）'
+          : '✅ 完整字幕已就緒（0 延遲・$0 費用）';
     dom.localRealtimeToggleBtn.classList.add('hidden');
-  } else if (mode === 'pretranslate') {
-    dom.localLiveDot.classList.toggle('paused', state.pretransPaused);
-    dom.localModeLabel.textContent = '整檔高速並發產生完整字幕（0 延遲）';
-  } else if (isLookAhead) {
-    if (!state.localRealtimeEnabled) {
+  } else {
+    dom.localRealtimeToggleBtn.classList.remove('hidden');
+    if (!state.localRealtimeEnabled || state.pretransPaused) {
       dom.localLiveDot.classList.add('paused');
-      dom.localModeLabel.textContent = '超前預譯已暫停（已譯段落仍 0 延遲同步）';
+      dom.localModeLabel.textContent = '背景產生字幕已暫停（已譯段落仍 0 延遲同步）';
     } else if (state.localLookAheadEngine === 'mp4') {
-      dom.localLiveDot.classList.toggle('paused', state.pretransPaused);
-      dom.localModeLabel.textContent = '⚡ MP4 高速串流抽音・背景自動產生完整字幕中';
+      dom.localLiveDot.classList.remove('paused');
+      dom.localModeLabel.textContent = '⚡ MP4 零記憶體抽音・背景產生完整字幕中（完成自動存雲端）';
     } else if (state.localLookAheadEngine === 'memory') {
-      dom.localLiveDot.classList.toggle('paused', state.pretransPaused);
-      dom.localModeLabel.textContent = '🚀 快速音軌並發・背景自動產生完整字幕中';
+      dom.localLiveDot.classList.remove('paused');
+      dom.localModeLabel.textContent = '🚀 並發音軌引擎・背景產生完整字幕中（完成自動存雲端）';
     } else if (state.localLookAheadEngine === 'scout') {
-      dom.localLiveDot.classList.toggle('paused', state.lookAheadLeadPaused && !isPlaying);
-      dom.localModeLabel.textContent = state.fullSubGenActive
-        ? '🚀 隱藏分身全片掃描產生完整字幕中'
-        : state.lookAheadLeadPaused
-          ? '🚀 超前緩衝充足（0 延遲對嘴同步）'
-          : '🚀 隱藏分身超前預聽中（0 延遲同步）';
+      dom.localLiveDot.classList.remove('paused');
+      dom.localModeLabel.textContent = '🚀 隱藏分身全片掃描產生完整字幕中（完成自動存雲端）';
     } else {
       dom.localLiveDot.classList.add('paused');
-      dom.localModeLabel.textContent = '超前同步預譯就緒（0 延遲）';
+      dom.localModeLabel.textContent = '背景字幕引擎就緒（0 延遲同步）';
     }
-  } else if (!state.localRealtimeEnabled) {
-    dom.localLiveDot.classList.add('paused');
-    dom.localModeLabel.textContent = '即時翻譯已暫停';
-  } else if (isPlaying) {
-    dom.localLiveDot.classList.remove('paused');
-    dom.localModeLabel.textContent =
-      state.settings.liveEngine === 'live' ? '🚀 3.8 Live 極速同傳中' : '⚡ 影音檔極速串流聽譯中';
-  } else {
-    dom.localLiveDot.classList.add('paused');
-    dom.localModeLabel.textContent = '即時串流就緒（按播放即開始）';
   }
   updateLocalBufferBadge();
 }
@@ -2750,23 +2599,16 @@ function stopLocalLookAheadPipeline() {
   if (state.localLookAheadEngine === 'scout') {
     state.localLookAheadEngine = 'none';
   }
-  dom.localAudioMeterFill.style.width = '0%';
 }
 
 function handleLookAheadSeek(targetSec) {
-  if (state.mode !== 'local' || state.localTranslateMode !== 'lookahead' || state.localLookAheadEngine !== 'scout') {
-    return;
-  }
+  if (state.mode !== 'local' || state.localLookAheadEngine !== 'scout') return;
   if (!state.lookAheadScout || !state.localRealtimeEnabled) return;
-
-  const target = Math.max(0, Number(targetSec) || 0);
-  const coveredUntil = getCoveredContiguousUntil(target);
-  const leadFromTarget = coveredUntil - target;
-  // If user jumped to an untranslated region and scout isn't already scanning right here, re-aim scout immediately!
-  const scoutNear = state.lookAheadScoutSec >= target - 1 && state.lookAheadScoutSec <= target + 12;
-  if (leadFromTarget < 12 && !scoutNear) {
+  const t = Math.max(0, Number(targetSec) || 0);
+  if (!isTimeCoveredByLookAhead(t)) {
+    state.lookAheadEpoch += 1;
     state.lookAheadQueue = [];
-    state.lookAheadScout.jumpTo(target).catch(() => {});
+    state.lookAheadScout.jumpTo(t).catch(() => {});
     updateLocalBufferBadge();
   }
 }
@@ -2778,14 +2620,14 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
     return;
   }
 
-  stopLocalRealtimePipeline();
   stopLocalLookAheadPipeline();
   abortAllPretransControllers();
   state.pretransRunning = false;
   state.localLookAheadEngine = 'scout';
-  const wantFullScan = typeof fullScan === 'boolean' ? fullScan : Boolean(state.settings.autoGenerateFullSub || state.fullSubGenActive);
+  const wantFullScan =
+    typeof fullScan === 'boolean' ? fullScan : Boolean(state.settings.autoGenerateFullSub || state.fullSubGenActive);
   state.fullSubGenActive = wantFullScan;
-  state.subtitleSource = wantFullScan ? 'ai-generating' : 'ai-live';
+  state.subtitleSource = 'ai-generating';
   dom.pretransBarWrap.classList.add('hidden');
   dom.pretransPauseBtn.classList.add('hidden');
   dom.retransChunkBtn.classList.add('hidden');
@@ -2802,9 +2644,6 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
     maxLeadSec: 50,
     resumeLeadSec: 32,
     fullScan: wantFullScan,
-    onLevel: (lvl) => {
-      dom.localAudioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
-    },
     onProgress: (info) => {
       if (myToken !== state.sessionToken) return;
       state.lookAheadScoutSec = info.scoutSec;
@@ -2812,7 +2651,7 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
       updateLocalToolbarUI();
     },
     onSlice: (slice) => {
-      if (myToken !== state.sessionToken || state.mode !== 'local' || state.localTranslateMode !== 'lookahead' || state.importedSubtitleLock) return;
+      if (myToken !== state.sessionToken || state.mode !== 'local' || state.importedSubtitleLock) return;
       if (slice.isSilent) {
         addCoveredRange(slice.mediaStartSec, slice.mediaEndSec);
         updateLocalBufferBadge();
@@ -2826,7 +2665,6 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
     },
     onComplete: () => {
       if (myToken !== state.sessionToken || state.mode !== 'local' || !state.fullSubGenActive) return;
-      // Wait briefly for in-flight scout slices to finish, then seal & upload complete subtitle!
       const finalizeWhenDrained = () => {
         if (myToken !== state.sessionToken || state.mode !== 'local') return;
         if (state.lookAheadInFlight > 0 || state.lookAheadQueue.length > 0) {
@@ -2840,11 +2678,11 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
         saveSubtitleCache({ complete: true, syncCloud: true });
         updateLocalToolbarUI();
         updateSubtitleSourceBadgeUI();
-        setStatus('ready', `✅ 全片字幕產生完成（${state.cues.length} 句・已停用即時生成）`);
+        setStatus('ready', `✅ 全片完整字幕產生完成（${state.cues.length} 句・已存雲端）`);
         showToast(
           isCloudConfigured(state.settings)
             ? `🎉 全片字幕掃描完成（${state.cues.length} 句）並已自動存至 Google Drive 雲端！`
-            : `🎉 全片字幕掃描完成（${state.cues.length} 句），之後開啟將自動載入！`,
+            : `🎉 全片字幕掃描完成（${state.cues.length} 句），之後開啟將自動套用！`,
           5000
         );
       };
@@ -2854,7 +2692,7 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
 
   state.lookAheadScout = scout;
   updateLocalToolbarUI();
-  setStatus('working', '🚀 隱藏超前分身啟動中（領先 15～50 秒預譯，達成 0 延遲同步）...');
+  setStatus('working', '🚀 背景掃描產生完整字幕中（0 延遲對嘴同步）...');
 
   try {
     await scout.start(state.localObjectUrl, startPoint, {
@@ -2867,17 +2705,12 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
     if (!state.localRealtimeEnabled) {
       scout.setUserPaused(true);
     }
-    setStatus('ready', '🚀 超前同步預譯進行中（不限檔案大小・0 延遲對嘴同步）');
+    setStatus('ready', '🚀 背景產生完整字幕進行中（不限檔案大小・0 延遲對嘴）');
     updateLocalToolbarUI();
   } catch (err) {
     if (myToken !== state.sessionToken) return;
-    showToast(`超前分身啟動失敗（${err.message}），自動切換為極速串流即時模式`, 5000);
-    state.localTranslateMode = 'realtime';
-    state.localLookAheadEngine = 'none';
-    updateLocalToolbarUI();
-    if (!dom.nativeVideo.paused) {
-      await startLocalMediaRealtimePipeline();
-    }
+    setStatus('error', `背景掃描啟動失敗：${err.message}`);
+    showToast(`無法啟動背景掃描（${err.message}），請改轉為標準 MP4 或手動匯入 .SRT`, 5500);
   }
 }
 
@@ -2885,7 +2718,6 @@ async function drainLookAheadQueue(token) {
   if (
     token !== state.sessionToken ||
     state.mode !== 'local' ||
-    state.localTranslateMode !== 'lookahead' ||
     state.localLookAheadEngine !== 'scout' ||
     !state.localRealtimeEnabled
   ) {
@@ -2910,7 +2742,9 @@ async function drainLookAheadQueue(token) {
       glossary: state.settings.glossary,
       previousContext: state.lastTranslatedContext,
     });
-    if (token !== state.sessionToken || myEpoch !== state.lookAheadEpoch || state.mode !== 'local' || state.importedSubtitleLock) return;
+    if (token !== state.sessionToken || myEpoch !== state.lookAheadEpoch || state.mode !== 'local' || state.importedSubtitleLock) {
+      return;
+    }
     if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
     mergeCuesIntoState(res.cues, slice.mediaStartSec, slice.mediaEndSec);
     addCoveredRange(slice.mediaStartSec, slice.mediaEndSec);
@@ -2926,12 +2760,12 @@ async function drainLookAheadQueue(token) {
     }
   } catch (err) {
     if (token === state.sessionToken && state.mode === 'local') {
-      const msg = redactSecrets(err.message || '超前預譯失敗');
-      setStatus('error', `超前預譯錯誤：${msg}`);
+      const msg = redactSecrets(err.message || '翻譯失敗');
+      setStatus('error', `背景翻譯錯誤：${msg}`);
       if (err.status === 401 || err.status === 403 || err.status === 429) {
         state.localRealtimeEnabled = false;
         state.lookAheadScout?.setUserPaused(true);
-        showToast(`API 錯誤已暫停超前預譯：${msg}`, 5000);
+        showToast(`API 錯誤已暫停背景翻譯：${msg}`, 5000);
         updateLocalToolbarUI();
       }
     }
@@ -2955,8 +2789,7 @@ async function startLocalLookAheadPipeline({ cachedDoneIndices = [] } = {}) {
   const myToken = state.sessionToken;
   const file = state.localFile;
 
-  // Engine 1 (BEST for MP4/MOV/M4V/M4A of ANY size — even 5GB 2.5-hour videos!):
-  // Zero-RAM Streaming MP4 Audio Extractor -> 3-way concurrent full subtitle generation at 50x+ realtime!
+  // Engine 1: Zero-RAM Streaming MP4 Audio Extractor (works for 5GB+ 2.5-hour MP4/MOV/M4V/M4A without playing!)
   if (!state.mp4Extractor) {
     try {
       const extractor = await Mp4AudioExtractor.fromFile(file);
@@ -2974,7 +2807,6 @@ async function startLocalLookAheadPipeline({ cachedDoneIndices = [] } = {}) {
   }
 
   if (state.mp4Extractor) {
-    stopLocalRealtimePipeline();
     stopLocalLookAheadPipeline();
     state.localLookAheadEngine = 'mp4';
     state.fullSubGenActive = Boolean(state.settings.autoGenerateFullSub || state.settings.prefetchMode === 'full');
@@ -2989,27 +2821,26 @@ async function startLocalLookAheadPipeline({ cachedDoneIndices = [] } = {}) {
     return;
   }
 
-  // Engine 2: Non-MP4 files <= 120MB (MP3/WAV/OGG/FLAC/small WEBM/MKV) -> instant memory decode + 3-way concurrent!
+  // Engine 2: Non-MP4 files <= 120MB (MP3/WAV/OGG/FLAC/small WEBM/MKV) -> instant memory decode + 3-way parallel!
   if (state.decodedLocalAudio || (file.size > 0 && file.size <= LOCAL_MEMORY_DECODE_AUTO_CAP)) {
     if (!state.decodedLocalAudio) {
-      setStatus('working', '⚡ 正在快速提取音軌，馬上開始 0 延遲並發產生完整字幕...');
+      setStatus('working', '⚡ 正在快速提取音軌，馬上開始 0 延遲背景產生完整字幕...');
       dom.subZh.classList.add('interim');
       dom.subZh.textContent = '⚡ 正在快速解析音軌，約 3 秒後即自動產生完整字幕並 0 延遲同步...';
-      dom.subOrig.textContent = '（完成後將自動儲存至雲端，下次開啟即自動匯入、免重翻）';
+      dom.subOrig.textContent = '（完成後將自動儲存至雲端，下次開啟即自動套用、免重翻）';
 
       try {
         const decoded = await decodeLocalMediaAudio(file, LOCAL_MEMORY_DECODE_AUTO_CAP);
-        if (myToken !== state.sessionToken || state.localTranslateMode !== 'lookahead' || state.importedSubtitleLock) return;
+        if (myToken !== state.sessionToken || state.importedSubtitleLock) return;
         state.decodedLocalAudio = decoded;
         state.duration = decoded.duration;
       } catch {
-        if (myToken !== state.sessionToken || state.localTranslateMode !== 'lookahead' || state.importedSubtitleLock) return;
+        if (myToken !== state.sessionToken || state.importedSubtitleLock) return;
         await startLocalScoutPipeline(null, { fullScan: Boolean(state.settings.autoGenerateFullSub) });
         return;
       }
     }
 
-    stopLocalRealtimePipeline();
     stopLocalLookAheadPipeline();
     state.localLookAheadEngine = 'memory';
     state.fullSubGenActive = Boolean(state.settings.autoGenerateFullSub || state.settings.prefetchMode === 'full');
@@ -3024,16 +2855,16 @@ async function startLocalLookAheadPipeline({ cachedDoneIndices = [] } = {}) {
     return;
   }
 
-  // Engine 3: Non-MP4 large file (>120MB MKV/WEBM/AVI) -> Hidden Look-Ahead Scout (continuous full-scan when enabled!)
+  // Engine 3: Non-MP4 large file (>120MB MKV/WEBM/AVI) -> Hidden Scout
   dom.subZh.classList.add('interim');
-  dom.subZh.textContent = '🚀 已啟動「隱藏超前分身」掃描產生完整字幕中...';
-  dom.subOrig.textContent = '免等待整檔載入！可直接按播放，完成後將自動存至雲端、下次開啟即自動匯入';
+  dom.subZh.textContent = '🚀 已啟動背景隱藏分身掃描產生完整字幕中...';
+  dom.subOrig.textContent = '免等待整檔載入！完成後將自動存至雲端、下次開啟自動套用';
   await startLocalScoutPipeline(null, { fullScan: Boolean(state.settings.autoGenerateFullSub) });
 }
 
 async function startFullSubtitleGeneration({ forceRestart = false } = {}) {
-  if (state.mode !== 'youtube' && state.mode !== 'local') {
-    showToast('請先載入 YouTube 網址或本機影音檔，即可一鍵產生完整字幕檔');
+  if (state.mode !== 'youtube' && state.mode !== 'local' && state.mode !== 'direct') {
+    showToast('請先載入 YouTube 網址、直連影音網址或本機影音檔');
     return;
   }
   if (!state.settings.apiKey) {
@@ -3042,17 +2873,16 @@ async function startFullSubtitleGeneration({ forceRestart = false } = {}) {
     return;
   }
 
-  // If currently generating and user clicked without forceRestart, toggle pause/resume cleanly
   if (!forceRestart && state.fullSubGenActive && state.pretransRunning) {
     state.pretransPaused = true;
     abortAllPretransControllers();
     updatePauseButtonUI();
     updateSubtitleSourceBadgeUI();
+    updateHeadlessWorkbenchUI();
     showToast('⏸ 已暫停產生完整字幕（再點一次可繼續）');
     return;
   }
 
-  // Lift imported lock if user explicitly clicked "重新產生字幕"
   if (state.importedSubtitleLock) {
     state.importedSubtitleLock = false;
     state.cues = [];
@@ -3067,6 +2897,7 @@ async function startFullSubtitleGeneration({ forceRestart = false } = {}) {
   state.localRealtimeEnabled = true;
   updatePauseButtonUI();
   updateSubtitleSourceBadgeUI();
+  updateHeadlessWorkbenchUI();
 
   if (state.mode === 'youtube') {
     if (state.segments.length === 0) {
@@ -3076,12 +2907,16 @@ async function startFullSubtitleGeneration({ forceRestart = false } = {}) {
       renderSegmentTrack();
     }
     runPreTranslationLoop(state.sessionToken);
-    showToast('✨ 已開始背景並發產生全片完整字幕檔，完成後自動存至雲端！', 4000);
+    showToast('✨ 已開始背景並發產生全片完整字幕，完成後自動存至雲端！', 4000);
+    return;
+  }
+
+  if (state.mode === 'direct' && state.source) {
+    await startDirectUrlSubtitleGeneration(state.source, state.sessionToken);
     return;
   }
 
   // Local media file
-  state.localTranslateMode = 'lookahead';
   if (state.localLookAheadEngine === 'mp4' || state.localLookAheadEngine === 'memory') {
     if (state.segments.length === 0) {
       initSegments(state.duration || dom.nativeVideo.duration || 0, []);
@@ -3095,7 +2930,7 @@ async function startFullSubtitleGeneration({ forceRestart = false } = {}) {
     await startLocalLookAheadPipeline({ cachedDoneIndices: [] });
   }
   updateLocalToolbarUI();
-  showToast('✨ 已開始背景產生整部影片完整字幕檔，完成後自動存至雲端！', 4000);
+  showToast('✨ 已開始背景產生整部影片完整字幕，完成後自動存至雲端！', 4000);
 }
 
 async function loadLocalVideoFile(file) {
@@ -3104,7 +2939,6 @@ async function loadLocalVideoFile(file) {
   const myToken = state.sessionToken;
   state.mode = 'local';
   state.localFile = file;
-  state.localTranslateMode = 'lookahead';
   state.localLookAheadEngine = 'none';
   state.localRealtimeEnabled = true;
   state.localObjectUrl = URL.createObjectURL(file);
@@ -3117,7 +2951,7 @@ async function loadLocalVideoFile(file) {
   dom.audioBackdropName.textContent = file.name;
   dom.audioBackdropSub.textContent = isCloudConfigured(state.settings)
     ? '☁️ 正在自動比對 Google Drive 雲端字幕庫...'
-    : '🚀 正在準備字幕（支援自動產生完整字幕檔）...';
+    : '🚀 正在準備背景產生完整字幕...';
   updateLocalAudioStageUI(audioOnly);
 
   dom.nativeVideo.removeAttribute('crossorigin');
@@ -3139,7 +2973,6 @@ async function loadLocalVideoFile(file) {
   state.mediaIdentity = identity;
   state.cacheKey = identity.mediaKey;
 
-  // Step 1B: If user pre-imported a .srt before choosing this video file, bind it immediately & skip AI!
   if (state.pendingImportedSub && state.pendingImportedSub.cues.length > 0) {
     const pending = state.pendingImportedSub;
     state.pendingImportedSub = null;
@@ -3156,7 +2989,7 @@ async function loadLocalVideoFile(file) {
   const matched = await lookupBestCachedSubtitle(identity, legacyKey);
   if (myToken !== state.sessionToken) return;
 
-  // Step 2: If Cloud or Local already has a COMPLETE subtitle -> auto-import & DO NOT start realtime generation!
+  // Step 2: Cloud or Local complete subtitle found -> auto-apply ($0, no AI!)
   if (matched && matched.cues.length > 0 && matched.complete) {
     applyImportedOrMatchedSubtitles({
       cues: matched.cues,
@@ -3168,7 +3001,7 @@ async function loadLocalVideoFile(file) {
     return;
   }
 
-  // Step 3: If partial subtitle exists, restore existing cues & resume remaining segments!
+  // Step 3: Resume partial progress if available
   let cachedDoneIndices = [];
   if (matched && matched.cues.length > 0) {
     state.cues = matched.cues;
@@ -3183,13 +3016,13 @@ async function loadLocalVideoFile(file) {
     renderTranscriptList();
     showToast(
       matched.from === 'cloud'
-        ? `☁️ 已從雲端接續先前進度（${state.cues.length} 句），自動補完剩餘段落`
-        : `⚡ 已接續本機先前進度（${state.cues.length} 句），自動補完剩餘段落`,
+        ? `☁️ 已從雲端接續進度（${state.cues.length} 句），自動補完剩餘段落`
+        : `⚡ 已接續本機進度（${state.cues.length} 句），自動補完剩餘段落`,
       3800
     );
   }
 
-  // Step 4: Auto-generate full subtitle (or wait if user disabled autoGenerateFullSub)
+  // Step 4: Auto-generate full subtitle in background (works even without pressing Play!)
   if (state.settings.autoGenerateFullSub) {
     await startLocalLookAheadPipeline({ cachedDoneIndices });
   } else {
@@ -3201,236 +3034,6 @@ async function loadLocalVideoFile(file) {
     dom.subOrig.textContent = '（可在設定中勾選「放入檔案自動產生完整字幕檔」）';
     setStatus('ready', '影片已就緒（等待產生或匯入字幕）');
   }
-}
-
-function stopLocalRealtimePipeline() {
-  state.liveQueue = [];
-  if (state.audioCapture) {
-    state.audioCapture.stop();
-    state.audioCapture = null;
-  }
-  if (state.liveClient) {
-    state.liveClient.disconnect(true);
-    state.liveClient = null;
-  }
-  dom.localAudioMeterFill.style.width = '0%';
-}
-
-async function startLocalMediaRealtimePipeline() {
-  if (state.mode !== 'local' || state.localTranslateMode !== 'realtime') return;
-  if (!state.localRealtimeEnabled) return;
-  if (!state.settings.apiKey) {
-    showToast('請先設定 Gemini API Key 以啟用即時翻譯');
-    dom.apiKeyBanner.classList.remove('hidden');
-    return;
-  }
-
-  const engine = state.settings.liveEngine || 'vad';
-  dom.localLiveEngineSelect.value = engine;
-  stopLocalRealtimePipeline();
-
-  state.audioCapture = new StreamAudioCapture({
-    vadThreshold: 0.011,
-    silenceMs: 220,
-    softPauseMs: 120,
-    softFlushAfterMs: 1050,
-    maxChunkMs: 1900,
-    minChunkMs: 320,
-    onLevel: (lvl) => {
-      dom.localAudioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
-      floatingPip.updateLevel(lvl);
-    },
-    onVadChunk: (chunk) => {
-      if (state.mode !== 'local' || state.localTranslateMode !== 'realtime' || !state.localRealtimeEnabled) return;
-      chunk.mediaEndSec = Number(dom.nativeVideo.currentTime) || 0;
-      enqueueVadTranslation(chunk);
-    },
-    onLivePcm16: (b64) => {
-      if (state.liveClient && state.liveClient.setupDone && !dom.nativeVideo.paused) {
-        state.liveClient.sendAudioChunk(b64);
-      }
-    },
-  });
-
-  if (engine === 'live' || engine === 'live-translate') {
-    const liveModelId =
-      engine === 'live-translate' ? 'gemini-3.5-live-translate-preview' : state.settings.liveModel || 'gemini-3.8-live';
-    const liveLabel = engine === 'live-translate' ? '3.5 Live Translate 連續極速同步' : '3.8 Live 極速同傳';
-    setStatus('working', `正在連線 Gemini ${liveLabel}串流...`);
-    const client = new VideoLiveTranslator();
-    state.liveClient = client;
-
-    client.onUsage = ({ model, usage }) => recordUsage({ model, usage });
-    client.onPartial = ({ original, translation, detectedLanguage }) => {
-      if (state.mode !== 'local') return;
-      if (detectedLanguage) updateLangBadge(detectedLanguage);
-      if (translation && !needsChineseTranslation(translation)) {
-        dom.subZh.classList.add('interim');
-        dom.subZh.textContent = translation;
-      }
-      if (original) {
-        dom.subOrig.textContent = original;
-      }
-      syncFloatingPip();
-    };
-    client.onTurnComplete = ({ original, translation, detectedLanguage }) => {
-      if (state.mode !== 'local') return;
-      if (detectedLanguage) updateLangBadge(detectedLanguage);
-      if (translation || original) {
-        appendLiveCue({ original, translation });
-      }
-    };
-    client.onGoAway = () => {
-      if (state.mode === 'local' && state.liveClient === client) {
-        client
-          .connect({
-            apiKey: state.settings.apiKey,
-            model: liveModelId,
-            targetLang: state.settings.targetLang,
-            glossary: state.settings.glossary,
-            resume: true,
-          })
-          .catch(() => {});
-      }
-    };
-    client.onStateChange = (st, detail) => {
-      if (st === 'ready') {
-        setStatus('live', `🚀 影音檔 ${liveLabel}進行中`);
-        updateLocalToolbarUI();
-      } else if (st === 'closed' && state.mode === 'local' && state.localTranslateMode === 'realtime') {
-        client
-          .connect({
-            apiKey: state.settings.apiKey,
-            model: liveModelId,
-            targetLang: state.settings.targetLang,
-            glossary: state.settings.glossary,
-            resume: true,
-          })
-          .catch(() => {
-            showToast('Live 連線中斷，已自動切回極速串流模式');
-            state.settings.liveEngine = 'vad';
-            saveSettingsToStorage();
-            applySettingsToUI();
-            startLocalMediaRealtimePipeline();
-          });
-      } else if (st === 'error') {
-        setStatus('error', detail || 'Live 串流錯誤');
-      }
-    };
-
-    try {
-      await client.connect({
-        apiKey: state.settings.apiKey,
-        model: liveModelId,
-        targetLang: state.settings.targetLang,
-        glossary: state.settings.glossary,
-      });
-      await state.audioCapture.startFromMediaElement(dom.nativeVideo, { mode: 'live' });
-      state.audioCapture.setPaused(dom.nativeVideo.paused);
-      updateLocalToolbarUI();
-    } catch (err) {
-      const nextEng = engine === 'live-translate' ? 'live' : 'vad';
-      showToast(`${liveLabel}連線失敗（${err.message}），自動切換為 ${nextEng === 'live' ? '3.8 Live' : '極速串流'}模式`, 4500);
-      state.settings.liveEngine = nextEng;
-      saveSettingsToStorage();
-      applySettingsToUI();
-      await startLocalMediaRealtimePipeline();
-    }
-    return;
-  }
-
-  // Default realtime: Dynamic Adaptive VAD + SSE Streaming
-  try {
-    await state.audioCapture.startFromMediaElement(dom.nativeVideo, { mode: 'vad' });
-    state.audioCapture.setPaused(dom.nativeVideo.paused);
-    if (!dom.nativeVideo.paused) {
-      setStatus('live', `⚡ 影音檔極速串流聽譯中（${state.settings.model}）`);
-    }
-    updateLocalToolbarUI();
-  } catch (err) {
-    setStatus('error', `無法連接影音檔音軌：${err.message}`);
-    showToast(`無法連接影音檔音軌：${err.message}`, 5000);
-  }
-}
-
-async function switchLocalTranslateMode(newMode) {
-  if (state.mode !== 'local' || !state.localFile) return;
-  if (newMode === state.localTranslateMode) return;
-
-  if (state.importedSubtitleLock) {
-    showToast('目前已載入完整字幕檔（免即時生成）；若要重譯請點「🔄 重新產生字幕」', 3800);
-    dom.localTranslateModeSelect.value = state.localTranslateMode;
-    return;
-  }
-
-  abortAllPretransControllers();
-  state.pretransRunning = false;
-  stopLocalRealtimePipeline();
-  stopLocalLookAheadPipeline();
-
-  if (newMode === 'lookahead') {
-    state.localTranslateMode = 'lookahead';
-    state.localRealtimeEnabled = true;
-    updateLocalToolbarUI();
-    showToast('🚀 已切換為「超前同步預譯（0 延遲・不限大小）」');
-    await startLocalLookAheadPipeline();
-    return;
-  }
-
-  if (newMode === 'realtime') {
-    state.localTranslateMode = 'realtime';
-    state.localLookAheadEngine = 'none';
-    state.localRealtimeEnabled = true;
-    dom.pretransBarWrap.classList.add('hidden');
-    dom.pretransPauseBtn.classList.add('hidden');
-    dom.retransChunkBtn.classList.add('hidden');
-    updateLocalToolbarUI();
-    if (!dom.nativeVideo.paused) {
-      await startLocalMediaRealtimePipeline();
-    } else {
-      setStatus('ready', '已切回極速串流即時模式（按播放即開始）');
-    }
-    showToast('🎙️ 已切換為「邊播邊即時翻（極速串流）」');
-    return;
-  }
-
-  // Explicit full memory pre-translation mode (up to 220MB)
-  state.localTranslateMode = 'pretranslate';
-  state.localLookAheadEngine = 'memory';
-  updateLocalToolbarUI();
-  const myToken = state.sessionToken;
-
-  if (!state.decodedLocalAudio) {
-    setStatus('working', '正在解析本機影音檔音軌以進行整檔並發預譯...');
-    dom.subZh.classList.add('interim');
-    dom.subZh.textContent = '⏳ 正在本機提取音軌，馬上開始背景並發預譯整部字幕...';
-    dom.subOrig.textContent = '（若檔案大於 220MB，會自動切回「超前同步預譯」不限大小）';
-
-    try {
-      const decoded = await decodeLocalMediaAudio(state.localFile, 220 * 1024 * 1024);
-      if (myToken !== state.sessionToken || state.localTranslateMode !== 'pretranslate') return;
-      state.decodedLocalAudio = decoded;
-      state.duration = decoded.duration;
-    } catch (err) {
-      if (myToken !== state.sessionToken) return;
-      showToast(err.message, 5000);
-      state.localTranslateMode = 'lookahead';
-      state.localRealtimeEnabled = true;
-      updateLocalToolbarUI();
-      await startLocalScoutPipeline();
-      return;
-    }
-  }
-
-  const cached = (await idbGetSubtitle(state.cacheKey)) || loadLegacySubtitleCache(state.cacheKey);
-  const doneIndices =
-    cached && cached.chunkSec === state.settings.chunkSec && Array.isArray(cached.doneIndices)
-      ? cached.doneIndices
-      : [];
-  initSegments(state.duration || dom.nativeVideo.duration || 0, doneIndices);
-  state.pretransPaused = false;
-  updatePauseButtonUI();
-  runPreTranslationLoop(myToken);
 }
 
 function loadScriptOnce(src) {
@@ -3446,791 +3049,6 @@ function loadScriptOnce(src) {
     s.onerror = () => reject(new Error('Script load failed'));
     document.head.appendChild(s);
   });
-}
-
-// ============================================================================
-// Chrome Tab Capture + Live Translation + Interactive Main-Video Crop Lock
-// ============================================================================
-
-async function startTabCapture({ preferFloating = false, callerWindow = window, theaterMode = null } = {}) {
-  if (!state.settings.apiKey) {
-    showToast('請先設定 Gemini API Key 再啟動即時翻譯');
-    openSettingsModal();
-    return;
-  }
-  const activeNav =
-    callerWindow?.navigator?.mediaDevices && typeof callerWindow.navigator.mediaDevices.getDisplayMedia === 'function'
-      ? callerWindow.navigator
-      : navigator;
-  if (!activeNav.mediaDevices || typeof activeNav.mediaDevices.getDisplayMedia !== 'function') {
-    showToast('此瀏覽器不支援分頁擷取，請使用電腦版 Chrome / Edge');
-    return;
-  }
-
-  const syncSupported = isSyncDelayBufferSupported();
-  const wantTheater =
-    theaterMode !== null
-      ? Boolean(theaterMode && syncSupported)
-      : Boolean(state.settings.syncTheaterEnabled && syncSupported);
-  if (syncSupported && theaterMode !== null) {
-    state.settings.syncTheaterEnabled = wantTheater;
-    saveSettingsToStorage();
-    updateCaptureSyncUI();
-  }
-
-  const useFloatingFocus = Boolean(preferFloating || floatingPip.isOpen);
-  const supportedConstraints = activeNav.mediaDevices.getSupportedConstraints?.() || {};
-  const audioConstraints = {
-    echoCancellation: false,
-    noiseSuppression: false,
-    autoGainControl: false,
-  };
-  // Always suppress original tab's raw speakers when supported so we can switch 1-click between
-  // 3s Sync Delay Theater (delayed audio) and Direct Subtitle Bar (0ms pass-through) with ZERO echo!
-  if (supportedConstraints.suppressLocalAudioPlayback) {
-    audioConstraints.suppressLocalAudioPlayback = true;
-  }
-
-  const displayOpts = {
-    video: { frameRate: { ideal: wantTheater ? 30 : 20, max: 60 } },
-    audio: audioConstraints,
-    selfBrowserSurface: 'exclude',
-    surfaceSwitching: 'include',
-  };
-
-  // Use CaptureController so Chrome AUTOMATICALLY focuses the video tab in Floating PiP mode -> NEVER auto-pauses!
-  const ControllerCtor = callerWindow?.CaptureController || window.CaptureController;
-  if (typeof ControllerCtor === 'function') {
-    try {
-      const controller = new ControllerCtor();
-      controller.setFocusBehavior(useFloatingFocus ? 'focus-captured-surface' : 'no-focus-change');
-      displayOpts.controller = controller;
-    } catch {
-      // ignore if browser rejects focus behavior
-    }
-  }
-
-  let stream;
-  try {
-    stream = await activeNav.mediaDevices.getDisplayMedia(displayOpts);
-  } catch (err) {
-    if (err.name !== 'NotAllowedError') {
-      showToast(`無法啟動分頁擷取：${err.message}`);
-    }
-    return;
-  }
-
-  const audioTracks = stream.getAudioTracks();
-  if (!audioTracks || audioTracks.length === 0) {
-    stream.getTracks().forEach((t) => t.stop());
-    showToast('⚠️ 沒有收到分頁聲音！請重新點擊並在彈窗勾選「分享分頁音訊」', 5500);
-    if (floatingPip.isOpen) {
-      floatingPip.update({
-        statusKind: 'error',
-        statusText: '⚠️ 未勾選「分享分頁音訊」— 請再點一次選取分頁並勾選音訊！',
-        needsPickTab: true,
-      });
-    }
-    return;
-  }
-
-  // Detect whether Chrome suppressed the original tab's local audio playback
-  const audioSettings = audioTracks[0]?.getSettings?.() || {};
-  const videoSettings = stream.getVideoTracks()[0]?.getSettings?.() || {};
-  const isBrowserTab = videoSettings.displaySurface === 'browser';
-  const suppressedLocalAudio =
-    audioSettings.suppressLocalAudioPlayback === true ||
-    (isBrowserTab &&
-      audioSettings.suppressLocalAudioPlayback !== false &&
-      Boolean(supportedConstraints.suppressLocalAudioPlayback));
-
-  const savedCrop = state.pendingCrop;
-  const preservedUrl = state.captureSourceUrl || state.source?.url || (dom.videoUrlInput?.value || '').trim();
-  resetCurrentSession();
-  state.pendingCrop = null;
-  state.mode = 'capture';
-  state.captureStream = stream;
-  state.captureAudioSuppressed = suppressedLocalAudio;
-  state.captureStartMs = Date.now();
-  state.capturePaused = false;
-  state.captureSourceUrl = preservedUrl;
-  state.liveCuesSinceCloudSync = 0;
-
-  if (dom.capturePauseBtn) {
-    dom.capturePauseBtn.textContent = '⏸ 暫停';
-    dom.capturePauseBtn.classList.remove('active');
-  }
-
-  dom.stageMeta.classList.remove('hidden');
-  dom.toggleTranscriptBtn.classList.remove('hidden');
-  dom.captureToolbar.classList.remove('hidden');
-  dom.captureStage.classList.remove('hidden');
-  updateCaptureSyncUI();
-  dom.platformBadge.textContent = wantTheater
-    ? '📺 0秒對嘴同步劇院'
-    : floatingPip.isOpen
-      ? '🪟 懸浮字幕即時翻'
-      : 'Chrome 分頁即時翻';
-  const trackLabel = stream.getVideoTracks()[0]?.label || '正在擷取的 Chrome 分頁';
-  dom.videoTitle.textContent = trackLabel;
-
-  // Bind URL identity so live translated subtitles can auto-save to Google Drive Cloud Vault!
-  if (preservedUrl && /^https?:\/\//i.test(preservedUrl)) {
-    const parsedForId = parseVideoSource(preservedUrl);
-    computeUrlMediaIdentity(parsedForId, state.settings.targetLang)
-      .then((identity) => {
-        if (state.mode !== 'capture') return;
-        state.mediaIdentity = identity;
-        state.cacheKey = identity.mediaKey;
-        updateSubtitleSourceBadgeUI();
-        syncFloatingPip();
-      })
-      .catch(() => {});
-  }
-
-  // Apply Bookmarklet-detected largest video crop automatically if present!
-  if (savedCrop) {
-    applyVideoCrop(savedCrop);
-    showToast('🎯 已自動裁切並鎖定最大主影片區域！', 3500);
-  } else {
-    clearVideoCrop();
-  }
-
-  // Listen for user clicking Chrome's built-in "Stop sharing" button
-  stream.getVideoTracks()[0]?.addEventListener('ended', () => {
-    if (state.mode === 'capture') {
-      if (state.cues.length > 0 && isCloudConfigured(state.settings) && state.mediaIdentity) {
-        syncCurrentSubtitlesToCloud({ complete: false, silent: true });
-      }
-      stopTabCaptureInternal();
-      setStatus('idle', '分頁擷取已結束');
-      showToast('已停止分頁擷取');
-    }
-  });
-
-  await applyCapturePlaybackMode();
-  await startLiveAudioPipeline();
-  syncFloatingPip({ needsPickTab: false });
-}
-
-async function applyCapturePlaybackMode() {
-  if (state.mode !== 'capture' || !state.captureStream) return;
-
-  if (state.syncDelayBuffer) {
-    state.syncDelayBuffer.stop();
-    state.syncDelayBuffer = null;
-  }
-
-  state.livePendingSpeechStreamSec = null;
-  state.liveTurnStartStreamSec = null;
-  state.liveBufferedInterim = null;
-  state.lastLeadMarginSec = null;
-  state.activeSubRenderKey = '';
-
-  const wantTheater = Boolean(state.settings.syncTheaterEnabled && isSyncDelayBufferSupported());
-  const delaySec = Math.max(2, Math.min(5, Math.round(Number(state.settings.syncDelaySec) || 3)));
-
-  if (wantTheater) {
-    state.syncTheaterActive = true;
-    state.syncBufferReady = false;
-    state.syncBufferSec = 0;
-    state.syncBufferEpoch += 1;
-
-    if (state.liveClearTimer) {
-      clearTimeout(state.liveClearTimer);
-      state.liveClearTimer = null;
-    }
-
-    // Mute 0ms pass-through audio monitor so user ONLY hears the 3s-delayed A/V-locked theater audio!
-    state.audioCapture?.setMonitorPlayback(false);
-
-    const pipVideo = floatingPip.isOpen ? floatingPip.videoElement : null;
-    const targetVideo = pipVideo || dom.captureVideo;
-
-    if (pipVideo) {
-      // Main tab keeps muted preview cleared while PiP Theater owns the MSE delayed video
-      dom.captureVideo.srcObject = null;
-      dom.captureVideo.muted = true;
-    }
-
-    dom.platformBadge.textContent = '📺 0秒對嘴同步劇院';
-    setStatus('working', `⏳ 建立 ${delaySec}.0 秒同步緩衝中...`);
-    dom.subZh.classList.add('interim');
-    dom.subZh.textContent = `⏳ 正在建立 ${delaySec}.0 秒同步緩衝，馬上開始 0.0 秒對嘴中文字幕...`;
-    dom.subOrig.textContent = state.captureAudioSuppressed
-      ? '原分頁已自動靜音且不會暫停；AI 正提前翻譯中！'
-      : '提示：請將原影片分頁靜音以免雙重聲音，AI 正提前翻譯中！';
-    syncFloatingPip();
-
-    const myToken = state.sessionToken;
-    const myEpoch = state.syncBufferEpoch;
-
-    const buf = new SyncDelayBuffer({
-      delaySec,
-      onBufferProgress: ({ bufferedSec, targetSec }) => {
-        if (myToken !== state.sessionToken || myEpoch !== state.syncBufferEpoch) return;
-        state.syncBufferSec = bufferedSec;
-        floatingPip.updateBufferProgress(bufferedSec, targetSec);
-        if (!state.syncBufferReady) {
-          dom.subZh.classList.add('interim');
-          dom.subZh.textContent = `⏳ 建立同步緩衝 ${bufferedSec.toFixed(1)}s / ${targetSec.toFixed(1)}s...`;
-        }
-      },
-      onStateChange: (st) => {
-        if (myToken !== state.sessionToken || myEpoch !== state.syncBufferEpoch) return;
-        if (st === 'playing') {
-          state.syncBufferReady = true;
-          state.syncBufferSec = buf.delaySec;
-          state.activeSubRenderKey = '';
-          dom.subZh.classList.remove('interim');
-          dom.subZh.textContent = '🎯 0.0 秒同步對嘴已就緒！';
-          dom.subOrig.textContent = '';
-          updateSyncLeadStatus();
-          syncFloatingPip();
-        } else if (st === 'buffering') {
-          state.syncBufferReady = false;
-          setStatus('working', `⏳ 調整同步緩衝至 ${buf.delaySec.toFixed(0)} 秒...`);
-          syncFloatingPip();
-        }
-      },
-      onError: (err) => {
-        if (myToken !== state.sessionToken || myEpoch !== state.syncBufferEpoch) return;
-        showToast(`同步緩衝異常（${err.message}），已切回輕量字幕條模式`, 4500);
-        setSyncTheaterMode(false);
-      },
-    });
-    state.syncDelayBuffer = buf;
-
-    try {
-      await buf.start(state.captureStream, targetVideo, {
-        muted: state.syncMuted,
-        volume: state.syncVolume,
-      });
-      if (state.activeCrop) {
-        if (pipVideo) floatingPip.applyCrop(state.activeCrop);
-      }
-    } catch (err) {
-      if (myToken !== state.sessionToken) return;
-      showToast(`無法啟動 3 秒同步劇院（${err.message}），自動切回原網頁字幕條`, 4500);
-      state.settings.syncTheaterEnabled = false;
-      saveSettingsToStorage();
-      updateCaptureSyncUI();
-      await applyCapturePlaybackMode();
-    }
-    return;
-  }
-
-  // Direct / Subtitle-Bar mode (0ms pass-through audio if original tab audio was suppressed)
-  state.syncTheaterActive = false;
-  state.syncBufferReady = false;
-  state.syncBufferSec = 0;
-
-  dom.captureVideo.srcObject = state.captureStream;
-  dom.captureVideo.muted = true; // Never play audio from captureVideo in direct mode
-  dom.captureVideo.play().catch(() => {});
-
-  // Seamless 0ms live audio pass-through if Chrome suppressed original tab speakers!
-  state.audioCapture?.setMonitorPlayback(Boolean(state.captureAudioSuppressed));
-
-  dom.platformBadge.textContent = floatingPip.isOpen ? '🪟 懸浮字幕即時翻' : 'Chrome 分頁即時翻';
-  if (!state.capturePaused) {
-    setStatus('live', `🎙️ 分頁即時聽譯中（${state.settings.liveEngine === 'vad' ? state.settings.model : state.settings.liveEngine}）`);
-  }
-  syncFloatingPip();
-}
-
-async function startLiveAudioPipeline() {
-  if (!state.captureStream) return;
-  const engine = state.settings.liveEngine || 'vad';
-  dom.liveEngineSelect.value = engine;
-
-  if (state.audioCapture) {
-    state.audioCapture.stop();
-    state.audioCapture = null;
-  }
-  if (state.liveClient) {
-    state.liveClient.disconnect(true);
-    state.liveClient = null;
-  }
-
-  state.livePendingSpeechStreamSec = null;
-  state.liveTurnStartStreamSec = null;
-  state.liveBufferedInterim = null;
-
-  const shouldMonitorDirect = !state.syncTheaterActive && Boolean(state.captureAudioSuppressed);
-
-  state.audioCapture = new StreamAudioCapture({
-    vadThreshold: 0.011,
-    silenceMs: 220,
-    softPauseMs: 120,
-    softFlushAfterMs: 1050,
-    maxChunkMs: 1900,
-    minChunkMs: 320,
-    onLevel: (lvl) => {
-      dom.audioMeterFill.style.width = `${Math.round(lvl * 100)}%`;
-      floatingPip.updateLevel(lvl);
-    },
-    onVadChunk: (chunk) => {
-      if (state.mode !== 'capture' || state.capturePaused) return;
-      if (state.syncTheaterActive && state.syncDelayBuffer && state.syncDelayBuffer.running) {
-        chunk.syncEpoch = state.syncBufferEpoch;
-        chunk.streamStartSec = state.syncDelayBuffer.perfMsToStreamTime(chunk.speechStartPerfMs);
-        chunk.streamEndSec = state.syncDelayBuffer.perfMsToStreamTime(chunk.speechEndPerfMs);
-      }
-      enqueueVadTranslation(chunk);
-    },
-    onLivePcm16: (b64, isVoice) => {
-      if (state.syncTheaterActive && state.syncDelayBuffer && state.syncDelayBuffer.running) {
-        const nowPerf = performance.now();
-        if (isVoice) {
-          if (state.livePendingSpeechStreamSec === null) {
-            state.livePendingSpeechStreamSec = Math.max(0, state.syncDelayBuffer.getLiveStreamTimeSec() - 0.14);
-          }
-          state.livePendingSpeechPerfMs = nowPerf;
-        } else if (
-          state.liveTurnStartStreamSec === null &&
-          state.livePendingSpeechStreamSec !== null &&
-          nowPerf - state.livePendingSpeechPerfMs > 1800
-        ) {
-          state.livePendingSpeechStreamSec = null;
-        }
-      }
-      if (state.liveClient && state.liveClient.setupDone && !state.capturePaused) {
-        state.liveClient.sendAudioChunk(b64);
-      }
-    },
-  });
-
-  if (engine === 'live' || engine === 'live-translate') {
-    const liveModelId =
-      engine === 'live-translate' ? 'gemini-3.5-live-translate-preview' : state.settings.liveModel || 'gemini-3.8-live';
-    const liveLabel = engine === 'live-translate' ? '3.5 Live Translate 連續極速同步' : '3.8 Live 極速同傳';
-    if (!state.syncTheaterActive) {
-      setStatus('working', `正在連線 Gemini ${liveLabel}串流...`);
-      dom.subZh.classList.add('interim');
-      dom.subZh.textContent = `⏳ 正在連線 Gemini ${liveLabel}引擎...`;
-      dom.subOrig.textContent = '';
-      syncFloatingPip();
-    }
-
-    const client = new VideoLiveTranslator();
-    state.liveClient = client;
-
-    client.onUsage = ({ model, usage }) => recordUsage({ model, usage });
-    client.onPartial = ({ original, translation, detectedLanguage }) => {
-      if (detectedLanguage) updateLangBadge(detectedLanguage);
-      if (state.syncTheaterActive && state.syncDelayBuffer && state.syncDelayBuffer.running) {
-        const liveNow = state.syncDelayBuffer.getLiveStreamTimeSec();
-        if (state.liveTurnStartStreamSec === null) {
-          const onset = state.livePendingSpeechStreamSec;
-          state.liveTurnStartStreamSec =
-            onset !== null && liveNow - onset <= 4.2 ? onset : Math.max(0, liveNow - 0.9);
-        }
-        state.liveBufferedInterim = {
-          syncEpoch: state.syncBufferEpoch,
-          start: state.liveTurnStartStreamSec,
-          original,
-          translation,
-        };
-        return;
-      }
-      if (translation && !needsChineseTranslation(translation)) {
-        dom.subZh.classList.add('interim');
-        dom.subZh.textContent = translation;
-      }
-      if (original) {
-        dom.subOrig.textContent = original;
-      }
-      syncFloatingPip();
-      scheduleLiveSubtitleFade();
-    };
-    client.onTurnComplete = ({ original, translation, detectedLanguage }) => {
-      if (detectedLanguage) updateLangBadge(detectedLanguage);
-      if (state.syncTheaterActive && state.syncDelayBuffer && state.syncDelayBuffer.running) {
-        const liveNow = state.syncDelayBuffer.getLiveStreamTimeSec();
-        const startSec =
-          state.liveTurnStartStreamSec ?? state.livePendingSpeechStreamSec ?? Math.max(0, liveNow - 1.2);
-        const endSec = Math.max(startSec + 1.8, liveNow + 0.55);
-        state.liveTurnStartStreamSec = null;
-        state.livePendingSpeechStreamSec = null;
-        state.liveBufferedInterim = null;
-        if (translation || original) {
-          appendLiveCue({
-            original,
-            translation,
-            startSec,
-            endSec,
-            syncEpoch: state.syncBufferEpoch,
-            updateDisplay: false,
-          });
-        }
-        return;
-      }
-      if (translation || original) {
-        appendLiveCue({ original, translation });
-      }
-    };
-    client.onGoAway = () => {
-      if (state.mode === 'capture' && state.liveClient === client) {
-        client
-          .connect({
-            apiKey: state.settings.apiKey,
-            model: liveModelId,
-            targetLang: state.settings.targetLang,
-            glossary: state.settings.glossary,
-            resume: true,
-          })
-          .catch(() => {});
-      }
-    };
-    client.onStateChange = (st, detail) => {
-      if (st === 'ready') {
-        if (state.syncTheaterActive) {
-          updateSyncLeadStatus();
-        } else {
-          setStatus('live', `🌐 Gemini ${liveLabel}進行中`);
-        }
-      } else if (st === 'closed' && state.mode === 'capture') {
-        setStatus('working', 'Live 連線重連中...');
-        client
-          .connect({
-            apiKey: state.settings.apiKey,
-            model: liveModelId,
-            targetLang: state.settings.targetLang,
-            glossary: state.settings.glossary,
-            resume: true,
-          })
-          .catch((e) => {
-            setStatus('error', e.message);
-            showToast(`Live 重連失敗，已自動切回短分段極速模式`, 4000);
-            state.settings.liveEngine = 'vad';
-            saveSettingsToStorage();
-            applySettingsToUI();
-            startLiveAudioPipeline();
-          });
-      } else if (st === 'error') {
-        setStatus('error', detail || 'Live 串流錯誤');
-      }
-    };
-
-    try {
-      await client.connect({
-        apiKey: state.settings.apiKey,
-        model: liveModelId,
-        targetLang: state.settings.targetLang,
-        glossary: state.settings.glossary,
-      });
-      await state.audioCapture.startFromStream(state.captureStream, {
-        mode: 'live',
-        monitorPlayback: shouldMonitorDirect,
-      });
-      if (!state.syncTheaterActive) {
-        dom.subZh.classList.remove('interim');
-        dom.subZh.textContent = `🎧 已連線（${liveLabel}）！直接在原影片按播放即邊聽邊譯`;
-        dom.subOrig.textContent = floatingPip.isOpen
-          ? '直接留在原影片分頁觀看即可，不會自動暫停！'
-          : '提示：點上方「📺 懸浮劇院」即可享受 0 秒對嘴同步！';
-        syncFloatingPip();
-      }
-    } catch (err) {
-      const nextEng = engine === 'live-translate' ? 'live' : 'vad';
-      showToast(`${liveLabel}連線失敗（${err.message}），自動切換為 ${nextEng === 'live' ? '3.8 Live' : '短分段極速'}模式`, 4500);
-      state.settings.liveEngine = nextEng;
-      saveSettingsToStorage();
-      applySettingsToUI();
-      await startLiveAudioPipeline();
-    }
-    return;
-  }
-
-  // Default: VAD Chunked Live Translation (super accurate & great with 3s Sync Delay Buffer!)
-  try {
-    await state.audioCapture.startFromStream(state.captureStream, {
-      mode: 'vad',
-      monitorPlayback: shouldMonitorDirect,
-    });
-    if (state.syncTheaterActive) {
-      if (state.syncBufferReady) updateSyncLeadStatus();
-    } else {
-      setStatus('live', `🎙️ 分頁即時聽譯中（${state.settings.model}）`);
-      dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '🎧 正在聆聽分頁音訊！直接在原影片按播放即浮現中文字幕';
-      dom.subOrig.textContent = floatingPip.isOpen
-        ? '直接留在原影片分頁觀看即可，不會自動暫停！'
-        : '提示：點上方「📺 3秒對嘴」即可切換 0.0 秒精準對嘴模式！';
-      syncFloatingPip();
-    }
-  } catch (err) {
-    setStatus('error', err.message);
-    showToast(err.message, 5000);
-  }
-}
-
-function enqueueVadTranslation(chunk) {
-  chunk.capturedAt = Date.now();
-  // In Sync Theater mode, we buffer 3–5s ahead so allow up to 3 queued utterances (no dropped dialogue!);
-  // in Direct mode keep at most 1 newest pending utterance so live subtitles never drift behind.
-  const maxQueue = state.mode === 'capture' && state.syncTheaterActive ? 3 : 1;
-  while (state.liveQueue.length >= maxQueue) {
-    state.liveQueue.shift();
-  }
-  state.liveQueue.push(chunk);
-  drainVadQueue();
-}
-
-async function drainVadQueue() {
-  const isRealtimeActive =
-    state.mode === 'capture' ||
-    (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled);
-  const maxInFlight = state.mode === 'capture' && state.syncTheaterActive ? 3 : 2;
-  if (state.liveInFlight >= maxInFlight || state.liveQueue.length === 0 || !isRealtimeActive) return;
-
-  const chunk = state.liveQueue.shift();
-  const maxAgeMs = state.mode === 'capture' && state.syncTheaterActive ? 8500 : 4500;
-  if (chunk.capturedAt && Date.now() - chunk.capturedAt > maxAgeMs) {
-    drainVadQueue();
-    return;
-  }
-
-  const activeMode = state.mode;
-  const myToken = state.sessionToken;
-  const seq = ++state.liveStreamSeq;
-  const isSyncedChunk =
-    activeMode === 'capture' &&
-    typeof chunk.streamStartSec === 'number' &&
-    Number.isFinite(chunk.streamStartSec) &&
-    chunk.syncEpoch === state.syncBufferEpoch;
-  state.liveInFlight += 1;
-
-  try {
-    const res = await translateLiveAudioUtteranceStream({
-      apiKey: state.settings.apiKey,
-      model: state.settings.model,
-      audioBase64: chunk.base64,
-      mimeType: chunk.mimeType,
-      targetLang: state.settings.targetLang,
-      glossary: state.settings.glossary,
-      previousContext: state.lastTranslatedContext,
-      onPartial: ({ translation, original, detectedLanguage }) => {
-        if (myToken !== state.sessionToken || state.mode !== activeMode) return;
-        if (detectedLanguage) updateLangBadge(detectedLanguage);
-        // In Sync Theater mode, stash interim with its exact speechStartSec so syncSubtitleLoop()
-        // ONLY displays it once the delayed video actually reaches speechStartSec!
-        if (isSyncedChunk && state.syncTheaterActive) {
-          if (translation && !needsChineseTranslation(translation)) {
-            state.liveBufferedInterim = {
-              syncEpoch: chunk.syncEpoch,
-              start: chunk.streamStartSec,
-              original,
-              translation,
-            };
-          }
-          return;
-        }
-        if (seq < state.liveLatestDisplayedSeq) return;
-        state.liveLatestDisplayedSeq = seq;
-        if (translation && !needsChineseTranslation(translation)) {
-          dom.subZh.classList.add('interim');
-          dom.subZh.textContent = translation;
-        }
-        if (original) {
-          dom.subOrig.textContent = original;
-        }
-        syncFloatingPip();
-        scheduleLiveSubtitleFade();
-      },
-    });
-    if (myToken !== state.sessionToken || state.mode !== activeMode) return;
-    if (res.detectedLanguage) updateLangBadge(res.detectedLanguage);
-    if (res.hasSpeech && (res.translation || res.original)) {
-      if (isSyncedChunk && state.syncTheaterActive && chunk.syncEpoch === state.syncBufferEpoch) {
-        const startSec = chunk.streamStartSec;
-        const endSec = Math.max(
-          startSec + 1.8,
-          (typeof chunk.streamEndSec === 'number' ? chunk.streamEndSec : startSec + (chunk.durationSec || 1.6)) + 0.55
-        );
-        if (
-          state.liveBufferedInterim &&
-          state.liveBufferedInterim.syncEpoch === chunk.syncEpoch &&
-          Math.abs(state.liveBufferedInterim.start - startSec) < 0.3
-        ) {
-          state.liveBufferedInterim = null;
-        }
-        appendLiveCue({
-          original: res.original,
-          translation: res.translation,
-          startSec,
-          endSec,
-          syncEpoch: chunk.syncEpoch,
-          updateDisplay: false,
-        });
-      } else {
-        const isStaleDisplay = seq < state.liveLatestDisplayedSeq;
-        if (!isStaleDisplay) {
-          state.liveLatestDisplayedSeq = seq;
-        }
-        if (activeMode === 'local' && typeof chunk.mediaEndSec === 'number') {
-          const endSec = chunk.mediaEndSec;
-          const startSec = Math.max(0, endSec - (chunk.durationSec || 1.8));
-          appendLiveCue({
-            original: res.original,
-            translation: res.translation,
-            startSec,
-            endSec,
-            updateDisplay: !isStaleDisplay,
-          });
-        } else {
-          appendLiveCue({
-            original: res.original,
-            translation: res.translation,
-            updateDisplay: !isStaleDisplay,
-          });
-        }
-      }
-    }
-  } catch (err) {
-    if (myToken === state.sessionToken && state.mode === activeMode) {
-      setStatus('error', `即時翻譯錯誤：${redactSecrets(err.message)}`);
-    }
-  } finally {
-    state.liveInFlight -= 1;
-    drainVadQueue();
-  }
-}
-
-function stopTabCaptureInternal() {
-  state.liveQueue = [];
-  state.capturePaused = false;
-  state.syncTheaterActive = false;
-  state.syncBufferReady = false;
-  state.syncBufferSec = 0;
-  state.captureAudioSuppressed = false;
-  state.livePendingSpeechStreamSec = null;
-  state.liveTurnStartStreamSec = null;
-  state.liveBufferedInterim = null;
-  state.lastLeadMarginSec = null;
-  if (state.liveClearTimer) {
-    clearTimeout(state.liveClearTimer);
-    state.liveClearTimer = null;
-  }
-  if (state.syncDelayBuffer) {
-    state.syncDelayBuffer.stop();
-    state.syncDelayBuffer = null;
-  }
-  if (state.audioCapture) {
-    state.audioCapture.stop();
-    state.audioCapture = null;
-  }
-  if (state.liveClient) {
-    state.liveClient.disconnect(true);
-    state.liveClient = null;
-  }
-  if (state.captureStream) {
-    state.captureStream.getTracks().forEach((t) => t.stop());
-    state.captureStream = null;
-  }
-  dom.captureVideo.srcObject = null;
-  dom.audioMeterFill.style.width = '0%';
-  floatingPip.updateLevel(0);
-  setCropMode(false);
-  clearVideoCrop();
-  syncFloatingPip();
-}
-
-// ============================================================================
-// Interactive Main-Video Crop Lock (GPU CSS Viewport Zoom)
-// ============================================================================
-
-function applyVideoCrop(crop) {
-  if (!crop || crop.w < 0.08 || crop.h < 0.08) return;
-  state.activeCrop = crop;
-  dom.captureVideo.classList.add('cropped');
-  dom.captureVideo.style.width = `${(100 / crop.w).toFixed(3)}%`;
-  dom.captureVideo.style.height = `${(100 / crop.h).toFixed(3)}%`;
-  dom.captureVideo.style.left = `${(-(crop.x / crop.w) * 100).toFixed(3)}%`;
-  dom.captureVideo.style.top = `${(-(crop.y / crop.h) * 100).toFixed(3)}%`;
-  dom.resetCropBtn.classList.remove('hidden');
-  floatingPip.applyCrop(crop);
-}
-
-function clearVideoCrop() {
-  state.activeCrop = null;
-  dom.captureVideo.classList.remove('cropped');
-  dom.captureVideo.style.width = '100%';
-  dom.captureVideo.style.height = '100%';
-  dom.captureVideo.style.left = '0';
-  dom.captureVideo.style.top = '0';
-  dom.resetCropBtn.classList.add('hidden');
-  floatingPip.clearCrop();
-}
-
-function setCropMode(enabled) {
-  state.cropMode = Boolean(enabled);
-  dom.cropToggleBtn.classList.toggle('active', state.cropMode);
-  dom.cropOverlay.classList.toggle('hidden', !state.cropMode);
-  dom.cropSelectionBox.classList.add('hidden');
-  if (state.cropMode) {
-    // Show full uncropped frame so user can drag accurately
-    clearVideoCrop();
-  }
-}
-
-function bindCropDragHandlers() {
-  let dragging = false;
-  let startX = 0;
-  let startY = 0;
-  let curX = 0;
-  let curY = 0;
-
-  dom.cropOverlay.addEventListener('pointerdown', (ev) => {
-    if (!state.cropMode) return;
-    const rect = dom.cropOverlay.getBoundingClientRect();
-    dragging = true;
-    startX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
-    startY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
-    curX = startX;
-    curY = startY;
-    dom.cropOverlay.setPointerCapture(ev.pointerId);
-    dom.cropSelectionBox.classList.remove('hidden');
-    updateBox();
-  });
-
-  dom.cropOverlay.addEventListener('pointermove', (ev) => {
-    if (!dragging) return;
-    const rect = dom.cropOverlay.getBoundingClientRect();
-    curX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
-    curY = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
-    updateBox();
-  });
-
-  dom.cropOverlay.addEventListener('pointerup', () => {
-    if (!dragging) return;
-    dragging = false;
-    const rect = dom.cropOverlay.getBoundingClientRect();
-    const x1 = Math.min(startX, curX) / rect.width;
-    const y1 = Math.min(startY, curY) / rect.height;
-    const w = Math.abs(curX - startX) / rect.width;
-    const h = Math.abs(curY - startY) / rect.height;
-
-    setCropMode(false);
-    if (w >= 0.1 && h >= 0.1) {
-      applyVideoCrop({ x: x1, y: y1, w, h });
-      showToast('✂️ 已鎖定主影片範圍！點「還原全畫面」可隨時恢復');
-    } else {
-      showToast('框選範圍太小，已取消裁切');
-    }
-  });
-
-  function updateBox() {
-    const left = Math.min(startX, curX);
-    const top = Math.min(startY, curY);
-    const width = Math.abs(curX - startX);
-    const height = Math.abs(curY - startY);
-    dom.cropSelectionBox.style.left = `${left}px`;
-    dom.cropSelectionBox.style.top = `${top}px`;
-    dom.cropSelectionBox.style.width = `${width}px`;
-    dom.cropSelectionBox.style.height = `${height}px`;
-  }
 }
 
 // ============================================================================
@@ -4275,7 +3093,7 @@ async function copyAllTranscript() {
 }
 
 // ============================================================================
-// Modals (Settings & Bookmarklet)
+// Settings Modal
 // ============================================================================
 
 function openSettingsModal() {
@@ -4301,7 +3119,7 @@ function openSettingsModal() {
   if (dom.cloudTestStatus) {
     dom.cloudTestStatus.className = 'field-hint';
     dom.cloudTestStatus.textContent =
-      '字幕檔會以標準 .srt 存放在你的「我的雲端硬碟 > AIs > 影譯字幕雲端庫」，之後再開同影片或網址就會自動媒合匯入、免重翻！';
+      '字幕檔會以標準 .srt 存放在你的「我的雲端硬碟 > AIs > 影譯字幕雲端庫」，之後再開同影片或網址就會自動媒合套用、免重翻！';
   }
   dom.apiKeyTestStatus.className = 'field-hint';
   dom.apiKeyTestStatus.textContent = '支援與「隨身口譯官」共用同網域本機金鑰；可免費申請或使用 Google AI Pro 每月 $10 額度。';
@@ -4339,9 +3157,8 @@ function saveSettingsFromModal() {
   closeSettingsModal();
   showToast('✅ 設定已儲存');
 
-  // If a YouTube/local video was waiting for API key (and not locked by imported subtitle), kick off translation!
   if (state.settings.apiKey && !state.importedSubtitleLock) {
-    if (state.mode === 'youtube' || (state.mode === 'local' && state.localTranslateMode === 'pretranslate')) {
+    if (state.mode === 'youtube') {
       if (prevLang !== state.settings.targetLang || prevChunk !== state.settings.chunkSec) {
         state.cues = [];
         initSegments(state.duration, []);
@@ -4350,7 +3167,7 @@ function saveSettingsFromModal() {
       if (!state.pretransRunning && !state.pretransPaused) {
         runPreTranslationLoop(state.sessionToken);
       }
-    } else if (state.mode === 'local' && state.localTranslateMode === 'lookahead') {
+    } else if (state.mode === 'local') {
       if (state.localLookAheadEngine === 'none' || prevLang !== state.settings.targetLang) {
         startLocalLookAheadPipeline();
       } else if (
@@ -4360,30 +3177,14 @@ function saveSettingsFromModal() {
       ) {
         runPreTranslationLoop(state.sessionToken);
       }
-    } else if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
-      if (!dom.nativeVideo.paused) {
-        startLocalMediaRealtimePipeline();
-      } else {
-        setStatus('ready', '影音檔已載入・按下播放鍵立即進行極速串流翻譯');
-        dom.subZh.textContent = '🎧 已設定金鑰！按下播放鍵即自動極速串流翻譯成中文字幕';
-      }
+    } else if (state.mode === 'direct' && state.source) {
+      startDirectUrlSubtitleGeneration(state.source, state.sessionToken);
     }
   }
 }
 
-function openBookmarkletModal() {
-  const baseUrl = window.location.origin + window.location.pathname;
-  const code = buildLargestVideoBookmarklet(baseUrl);
-  dom.bookmarkletDragLink.href = code;
-  dom.bookmarkletModal.classList.remove('hidden');
-}
-
-function closeBookmarkletModal() {
-  dom.bookmarkletModal.classList.add('hidden');
-}
-
 // ============================================================================
-// Cloud Subtitle Vault Modal (Browse, Auto-Apply, Download, Delete)
+// Cloud Subtitle Vault Modal (Browse, 1-Click Open & Apply, Download, Delete)
 // ============================================================================
 
 function closeCloudVaultModal() {
@@ -4452,7 +3253,8 @@ function renderCloudVaultList() {
         (it) =>
           String(it.title || '').toLowerCase().includes(q) ||
           String(it.fileName || '').toLowerCase().includes(q) ||
-          String(it.videoId || '').toLowerCase().includes(q)
+          String(it.videoId || '').toLowerCase().includes(q) ||
+          String(it.canonicalUrl || '').toLowerCase().includes(q)
       )
     : all;
 
@@ -4460,7 +3262,7 @@ function renderCloudVaultList() {
   if (filtered.length === 0) {
     dom.cloudVaultList.innerHTML =
       all.length === 0
-        ? '<div class="transcript-empty">雲端字幕庫目前是空的。<br />載入影片並產生或匯入字幕後，就會自動歸檔在這裡！</div>'
+        ? '<div class="transcript-empty">雲端字幕庫目前是空的。<br />貼上網址點「✨ 產生字幕存雲端」或放入影音檔後，就會自動歸檔在這裡！</div>'
         : '<div class="transcript-empty">找不到符合關鍵字的雲端字幕</div>';
     return;
   }
@@ -4491,7 +3293,7 @@ function renderCloudVaultList() {
     const parts = [
       `${Number(item.cueCount) || 0} 句`,
       durStr ? `片長 ${durStr}` : '',
-      item.mediaType === 'youtube' ? 'YouTube' : '本機／網址',
+      item.mediaType === 'youtube' ? 'YouTube' : item.canonicalUrl ? '網址' : '本機檔案',
       item.targetLang || 'zh-TW',
       dtStr,
     ].filter(Boolean);
@@ -4503,10 +3305,26 @@ function renderCloudVaultList() {
     const actions = document.createElement('div');
     actions.className = 'vault-item-actions';
 
+    const playableUrl =
+      item.canonicalUrl || (item.videoId ? `https://www.youtube.com/watch?v=${item.videoId}` : '');
+    if (playableUrl && /^https?:\/\//i.test(playableUrl)) {
+      const openPlayBtn = document.createElement('button');
+      openPlayBtn.type = 'button';
+      openPlayBtn.className = 'mini-btn active-toggle';
+      openPlayBtn.textContent = '▶ 播放並套用';
+      openPlayBtn.addEventListener('click', () => {
+        closeCloudVaultModal();
+        dom.videoUrlInput.value = playableUrl;
+        dom.clearUrlBtn.classList.remove('hidden');
+        loadFromUrl(playableUrl, { providedTitle: item.title || '', headless: false });
+      });
+      actions.appendChild(openPlayBtn);
+    }
+
     const applyBtn = document.createElement('button');
     applyBtn.type = 'button';
-    applyBtn.className = 'mini-btn active-toggle';
-    applyBtn.textContent = '套用字幕';
+    applyBtn.className = 'mini-btn';
+    applyBtn.textContent = '套用到目前影片';
     applyBtn.addEventListener('click', async () => {
       applyBtn.disabled = true;
       applyBtn.textContent = '載入中...';
@@ -4529,7 +3347,7 @@ function renderCloudVaultList() {
         showToast(`套用失敗：${err.message}`, 4500);
       } finally {
         applyBtn.disabled = false;
-        applyBtn.textContent = '套用字幕';
+        applyBtn.textContent = '套用到目前影片';
       }
     });
 
@@ -4599,7 +3417,11 @@ function renderCloudVaultList() {
 function bindEvents() {
   dom.urlForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    loadFromUrl(dom.videoUrlInput.value);
+    loadFromUrl(dom.videoUrlInput.value, { headless: false });
+  });
+
+  dom.generateUrlSubBtn?.addEventListener('click', () => {
+    loadFromUrl(dom.videoUrlInput.value, { headless: true });
   });
 
   dom.videoUrlInput.addEventListener('input', () => {
@@ -4612,32 +3434,25 @@ function bindEvents() {
     dom.videoUrlInput.focus();
   });
 
-  dom.tabCaptureBtn.addEventListener('click', () => {
-    if (isDocumentPiPSupported()) {
-      openFloatingSubtitleBar({ promptPickTab: state.mode !== 'capture' });
+  // Headless Workbench actions
+  dom.headlessPlayNowBtn?.addEventListener('click', () => switchHeadlessToPlayback());
+  dom.headlessPauseBtn?.addEventListener('click', () => {
+    state.pretransPaused = !state.pretransPaused;
+    if (state.pretransPaused) {
+      abortAllPretransControllers();
     } else {
-      startTabCapture();
+      runPreTranslationLoop(state.sessionToken);
     }
+    updatePauseButtonUI();
+    updateHeadlessWorkbenchUI();
   });
-  dom.openPipFromCaptureBtn?.addEventListener('click', () => openFloatingSubtitleBar({ promptPickTab: false }));
-  dom.capturePauseBtn?.addEventListener('click', () => toggleCapturePause());
-  dom.fallbackOpenAndPipBtn?.addEventListener('click', async () => {
-    const targetUrl = state.source?.url || dom.openOriginalPageLink?.href || '';
-    // Start Document PiP synchronously while opener tab holds fresh user activation,
-    // and open the original video webpage right alongside it so user lands directly on the video!
-    const pipPromise = openFloatingSubtitleBar({ promptPickTab: true });
-    if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
-      const opened = window.open(targetUrl, '_blank', 'noopener,noreferrer');
-      if (!opened) {
-        dom.openOriginalPageLink?.classList.remove('hidden');
-        showToast('瀏覽器阻擋自動彈窗，請點「↗ 開啟原網頁」開啟影片分頁', 4500);
-      }
-    }
-    await pipPromise;
-  });
-  dom.fallbackPipOnlyBtn?.addEventListener('click', () => openFloatingSubtitleBar({ promptPickTab: true }));
-  dom.fallbackCaptureBtn.addEventListener('click', () => startTabCapture());
+  dom.headlessExportBtn?.addEventListener('click', () => exportSrtFile());
 
+  // Protected webpage fallback actions
+  dom.fallbackImportSubBtn?.addEventListener('click', () => dom.importSubFileInput?.click());
+  dom.fallbackLocalFileBtn?.addEventListener('click', () => dom.localFileInput?.click());
+
+  // Local media file & Subtitle import
   dom.localFileBtn.addEventListener('click', () => dom.localFileInput.click());
   dom.localChangeFileBtn.addEventListener('click', () => dom.localFileInput.click());
   dom.localFileInput.addEventListener('change', (ev) => {
@@ -4646,7 +3461,6 @@ function bindEvents() {
     dom.localFileInput.value = '';
   });
 
-  // Subtitle file import (.srt / .vtt / .ass / .json) -> immediately disables realtime AI generation!
   dom.importSubTopBtn?.addEventListener('click', () => dom.importSubFileInput?.click());
   dom.importSubBtn?.addEventListener('click', () => dom.importSubFileInput?.click());
   dom.importSubFileInput?.addEventListener('change', (ev) => {
@@ -4655,18 +3469,19 @@ function bindEvents() {
     dom.importSubFileInput.value = '';
   });
 
-  // Manual 1-click "Generate Full Subtitle" & "Save to Cloud Now"
   dom.generateFullSubBtn?.addEventListener('click', () => {
     startFullSubtitleGeneration({ forceRestart: state.importedSubtitleLock });
   });
   dom.cloudSyncNowBtn?.addEventListener('click', () => {
     syncCurrentSubtitlesToCloud({
-      complete: Boolean(state.importedSubtitleLock || (state.segments.length > 0 && state.segments.every((s) => s.status === 'done'))),
+      complete: Boolean(
+        state.importedSubtitleLock || (state.segments.length > 0 && state.segments.every((s) => s.status === 'done'))
+      ),
       silent: false,
     });
   });
 
-  // Local media player lifecycle -> automatic live audio translation on Play/Pause/Seek!
+  // Local media player events
   dom.nativeVideo.addEventListener('loadedmetadata', () => {
     try {
       dom.nativeVideo.playbackRate = Number(state.settings.playbackRate) || 1;
@@ -4686,33 +3501,16 @@ function bindEvents() {
     if (state.mode !== 'local') return;
     dom.audioDisc.classList.add('playing');
     if (state.importedSubtitleLock) {
-      dom.audioBackdropSub.textContent = '✅ 播放中・已匯入完整字幕（免即時生成・0 延遲同步）';
+      dom.audioBackdropSub.textContent = '✅ 播放中・已套用完整字幕（0 延遲精準對嘴）';
       updateLocalToolbarUI();
       return;
     }
-    dom.audioBackdropSub.textContent =
-      state.localTranslateMode === 'realtime'
-        ? '⚡ 播放中・極速串流語音翻譯進行中...'
-        : '🚀 播放中・0 延遲超前預譯字幕同步中';
-
-    if (state.localTranslateMode === 'lookahead' && state.localRealtimeEnabled) {
+    dom.audioBackdropSub.textContent = '🚀 播放中・0 延遲背景字幕同步中';
+    if (state.localRealtimeEnabled) {
       if (state.localLookAheadEngine === 'scout' && state.lookAheadScout) {
         await state.lookAheadScout.resumeFromUserGesture();
       } else if (state.localLookAheadEngine === 'none' && state.settings.apiKey) {
         await startLocalLookAheadPipeline();
-      }
-    } else if (state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
-      if (!state.audioCapture) {
-        await startLocalMediaRealtimePipeline();
-      } else {
-        await state.audioCapture.resumeContext();
-        state.audioCapture.setPaused(false);
-        setStatus(
-          'live',
-          state.settings.liveEngine === 'live'
-            ? '🚀 影音檔 3.8 Live 極速同傳進行中'
-            : `⚡ 影音檔極速串流聽譯中（${state.settings.model}）`
-        );
       }
     }
     updateLocalToolbarUI();
@@ -4722,16 +3520,8 @@ function bindEvents() {
     if (state.mode !== 'local') return;
     dom.audioDisc.classList.remove('playing');
     if (state.importedSubtitleLock) {
-      dom.audioBackdropSub.textContent = '⏸ 已暫停播放（已匯入字幕，無 API 消耗）';
-      updateLocalToolbarUI();
-      return;
-    }
-    if (state.localTranslateMode === 'realtime') {
-      state.audioCapture?.setPaused(true, { flush: true });
-      state.liveClient?.sendAudioStreamEnd();
-      dom.audioBackdropSub.textContent = '⏸ 已暫停播放（靜止不消耗 API 額度）';
-      setStatus('ready', '已暫停播放（再按播放即繼續即時翻譯）');
-    } else if (state.localTranslateMode === 'lookahead' && state.localRealtimeEnabled) {
+      dom.audioBackdropSub.textContent = '⏸ 已暫停播放（已套用完整字幕）';
+    } else if (state.localRealtimeEnabled) {
       dom.audioBackdropSub.textContent = '⏸ 主畫面已暫停・背景仍持續產生完整字幕檔中';
     }
     updateLocalToolbarUI();
@@ -4739,10 +3529,7 @@ function bindEvents() {
 
   dom.nativeVideo.addEventListener('seeking', () => {
     if (state.mode !== 'local' || state.importedSubtitleLock) return;
-    if (state.localTranslateMode === 'realtime') {
-      state.audioCapture?.clearBuffers();
-      state.liveClient?.sendAudioStreamEnd();
-    } else if (state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+    if (state.localLookAheadEngine === 'scout') {
       handleLookAheadSeek(Number(dom.nativeVideo.currentTime) || 0);
     } else {
       prioritizeChunkForTime(Number(dom.nativeVideo.currentTime) || 0);
@@ -4752,67 +3539,38 @@ function bindEvents() {
   dom.nativeVideo.addEventListener('ended', () => {
     if (state.mode !== 'local') return;
     dom.audioDisc.classList.remove('playing');
-    if (state.localTranslateMode === 'realtime') {
-      state.audioCapture?.setPaused(true, { flush: true });
-      state.liveClient?.sendAudioStreamEnd();
-      dom.audioBackdropSub.textContent = '✅ 播放結束（可點右下角「⬇ .SRT」下載字幕檔）';
-      setStatus('ready', `播放結束・共即時翻譯 ${state.cues.length} 句字幕`);
-    }
     updateLocalToolbarUI();
-  });
-
-  dom.localTranslateModeSelect.addEventListener('change', () => {
-    switchLocalTranslateMode(dom.localTranslateModeSelect.value);
-  });
-
-  dom.localLiveEngineSelect.addEventListener('change', () => {
-    state.settings.liveEngine = dom.localLiveEngineSelect.value;
-    dom.liveEngineSelect.value = state.settings.liveEngine;
-    saveSettingsToStorage();
-    if (state.mode === 'local' && state.localTranslateMode === 'realtime' && state.localRealtimeEnabled) {
-      startLocalMediaRealtimePipeline();
-    }
   });
 
   dom.localRealtimeToggleBtn.addEventListener('click', async () => {
     state.localRealtimeEnabled = !state.localRealtimeEnabled;
-    if (state.localTranslateMode === 'lookahead') {
-      if (state.localLookAheadEngine === 'scout') {
-        state.lookAheadScout?.setUserPaused(!state.localRealtimeEnabled);
-        if (state.localRealtimeEnabled) {
-          drainLookAheadQueue(state.sessionToken);
-        }
-      } else if (state.localLookAheadEngine === 'memory' || state.localLookAheadEngine === 'mp4') {
-        state.pretransPaused = !state.localRealtimeEnabled;
-        if (state.pretransPaused) {
-          abortAllPretransControllers();
-        } else {
-          runPreTranslationLoop(state.sessionToken);
-        }
-        updatePauseButtonUI();
-      } else if (state.localRealtimeEnabled) {
-        await startLocalLookAheadPipeline();
+    if (state.localLookAheadEngine === 'scout') {
+      state.lookAheadScout?.setUserPaused(!state.localRealtimeEnabled);
+      if (state.localRealtimeEnabled) {
+        drainLookAheadQueue(state.sessionToken);
       }
-      setStatus('ready', state.localRealtimeEnabled ? '🚀 已恢復超前同步預譯' : '⏸ 已暫停超前同步預譯');
-    } else {
-      if (!state.localRealtimeEnabled) {
-        stopLocalRealtimePipeline();
-        setStatus('ready', '已暫停本機影音檔即時翻譯');
-      } else if (!dom.nativeVideo.paused) {
-        await startLocalMediaRealtimePipeline();
+    } else if (state.localLookAheadEngine === 'memory' || state.localLookAheadEngine === 'mp4') {
+      state.pretransPaused = !state.localRealtimeEnabled;
+      if (state.pretransPaused) {
+        abortAllPretransControllers();
+      } else {
+        runPreTranslationLoop(state.sessionToken);
       }
+      updatePauseButtonUI();
+    } else if (state.localRealtimeEnabled) {
+      await startLocalLookAheadPipeline();
     }
+    setStatus('ready', state.localRealtimeEnabled ? '🚀 已繼續背景產生完整字幕' : '⏸ 已暫停背景產生字幕');
     updateLocalToolbarUI();
   });
 
-  // Drag & drop local video/audio OR subtitle (.srt/.vtt/.ass) file anywhere onto the page
+  // Drag & drop local video/audio OR subtitle (.srt/.vtt/.ass) anywhere on page
   const isMediaFile = (file) =>
     file &&
     (file.type.startsWith('video/') ||
       file.type.startsWith('audio/') ||
       /\.(mp4|mkv|webm|mov|avi|m4v|mp3|m4a|wav|flac|ogg|aac)$/i.test(file.name || ''));
-  const isSubtitleFile = (file) =>
-    file && /\.(srt|vtt|ass|ssa)$/i.test(file.name || '');
+  const isSubtitleFile = (file) => file && /\.(srt|vtt|ass|ssa)$/i.test(file.name || '');
 
   document.addEventListener('dragover', (ev) => {
     if (ev.dataTransfer?.types?.includes('Files')) {
@@ -4843,45 +3601,14 @@ function bindEvents() {
     }
   });
 
-  // Model & Live Engine quick switches
+  // Model quick switch
   dom.quickModelSelect.addEventListener('change', () => {
     state.settings.model = dom.quickModelSelect.value;
     saveSettingsToStorage();
-    syncFloatingPip();
     showToast(`已切換模型：${state.settings.model}`);
   });
 
-  dom.captureSyncModeBtn?.addEventListener('click', () => {
-    setSyncTheaterMode(!state.settings.syncTheaterEnabled);
-  });
-
-  dom.captureDelaySelect?.addEventListener('change', () => {
-    setSyncDelaySec(Number(dom.captureDelaySelect.value) || 3);
-  });
-
-  dom.liveEngineSelect.addEventListener('change', () => {
-    state.settings.liveEngine = dom.liveEngineSelect.value;
-    saveSettingsToStorage();
-    syncFloatingPip();
-    if (state.mode === 'capture') {
-      startLiveAudioPipeline();
-    }
-  });
-
-  dom.cropToggleBtn.addEventListener('click', () => setCropMode(!state.cropMode));
-  dom.resetCropBtn.addEventListener('click', () => {
-    clearVideoCrop();
-    showToast('已還原完整分頁畫面');
-  });
-  dom.stopCaptureBtn.addEventListener('click', () => {
-    if (state.cues.length > 0 && isCloudConfigured(state.settings) && state.mediaIdentity) {
-      syncCurrentSubtitlesToCloud({ complete: false, silent: true });
-    }
-    stopTabCaptureInternal();
-    setStatus('idle', '已停止分頁擷取');
-  });
-
-  // Playback speed (1.0x / 1.5x / 2.0x) & ±5s quick buttons
+  // Playback speed & ±5s seek
   if (dom.speedControlGroup) {
     dom.speedControlGroup.querySelectorAll('.speed-btn').forEach((btn) => {
       btn.addEventListener('click', () => setPlaybackRate(Number(btn.dataset.rate) || 1));
@@ -4895,6 +3622,7 @@ function bindEvents() {
     state.settings.showOriginal = !state.settings.showOriginal;
     saveSettingsToStorage();
     applySettingsToUI();
+    updateHeadlessWorkbenchUI();
   });
 
   dom.toggleOverlayBtn.addEventListener('click', () => {
@@ -4933,10 +3661,11 @@ function bindEvents() {
       abortAllPretransControllers();
     }
     updatePauseButtonUI();
+    updateHeadlessWorkbenchUI();
     if (!state.pretransPaused) {
       runPreTranslationLoop(state.sessionToken);
     } else {
-      dom.pretransStatusText.textContent = '⏸ 已暫停後台預譯（已譯好的字幕仍正常同步顯示）';
+      dom.pretransStatusText.textContent = '⏸ 已暫停背景產生字幕（已譯好的字幕仍正常同步顯示）';
     }
   });
 
@@ -4954,13 +3683,6 @@ function bindEvents() {
   });
 
   dom.exportSrtBtn.addEventListener('click', () => exportSrtFile());
-  dom.floatingPipBtn?.addEventListener('click', () => {
-    if (floatingPip.isOpen) {
-      floatingPip.close();
-    } else {
-      openFloatingSubtitleBar({ promptPickTab: state.mode === 'empty' || state.mode === 'webpage' });
-    }
-  });
 
   dom.fullscreenBtn.addEventListener('click', () => {
     if (document.fullscreenElement) {
@@ -4984,7 +3706,6 @@ function bindEvents() {
       idbDeleteSubtitle(state.cacheKey).catch(() => {});
     }
 
-    // Invalidate any in-flight look-ahead / pre-translation responses from before clearing
     state.lookAheadEpoch += 1;
     state.cues = [];
     state.lookAheadCoveredRanges = [];
@@ -4999,7 +3720,7 @@ function bindEvents() {
     const curTime = getCurrentPlayerTime();
     let restarted = false;
 
-    if (state.mode === 'local' && state.localTranslateMode === 'lookahead' && state.localLookAheadEngine === 'scout') {
+    if (state.mode === 'local' && state.localLookAheadEngine === 'scout') {
       if (state.lookAheadScout && state.localRealtimeEnabled) {
         state.lookAheadScout.jumpTo(curTime).catch(() => {});
         restarted = true;
@@ -5018,20 +3739,6 @@ function bindEvents() {
         runPreTranslationLoop(state.sessionToken);
         restarted = true;
       }
-    } else if (state.mode === 'local' && state.localTranslateMode === 'realtime') {
-      state.liveQueue = [];
-      state.audioCapture?.clearBuffers();
-      state.liveClient?.sendAudioStreamEnd();
-      dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '';
-      dom.subOrig.textContent = '';
-    } else if (state.mode === 'capture') {
-      state.liveQueue = [];
-      state.liveBufferedInterim = null;
-      state.audioCapture?.clearBuffers();
-      dom.subZh.classList.remove('interim');
-      dom.subZh.textContent = '';
-      dom.subOrig.textContent = '';
     } else {
       dom.subZh.classList.remove('interim');
       dom.subZh.textContent = '已清除此影片字幕快取';
@@ -5041,11 +3748,12 @@ function bindEvents() {
     renderTranscriptList();
     updateLocalToolbarUI();
     updateSubtitleSourceBadgeUI();
+    updateHeadlessWorkbenchUI();
     syncSubtitleLoop();
-    showToast(restarted ? '已清除字幕快取，正在從目前播放位置重新翻譯...' : '已清除目前影片字幕');
+    showToast(restarted ? '已清除字幕快取，正在重新翻譯...' : '已清除目前影片字幕');
   });
 
-  // Modals (Settings, Cloud Vault, Bookmarklet)
+  // Settings & Cloud Vault Modals
   dom.settingsBtn.addEventListener('click', openSettingsModal);
   dom.costPillBtn.addEventListener('click', openSettingsModal);
   dom.openSettingsFromBannerBtn.addEventListener('click', openSettingsModal);
@@ -5159,26 +3867,7 @@ function bindEvents() {
     showToast('本月估算統計已歸零');
   });
 
-  dom.bookmarkletBtn.addEventListener('click', openBookmarkletModal);
-  dom.closeBookmarkletBtn.addEventListener('click', closeBookmarkletModal);
-  dom.doneBookmarkletBtn.addEventListener('click', closeBookmarkletModal);
-  dom.bookmarkletDragLink.addEventListener('click', (ev) => {
-    ev.preventDefault();
-    showToast('請「按住這個按鈕並拖曳」到 Chrome 書籤列上使用！', 4000);
-  });
-  dom.copyBookmarkletBtn.addEventListener('click', async () => {
-    const baseUrl = window.location.origin + window.location.pathname;
-    const code = buildLargestVideoBookmarklet(baseUrl);
-    try {
-      await navigator.clipboard.writeText(code);
-      showToast('已複製書籤程式碼！可在 Chrome 新增書籤並貼到網址欄');
-    } catch {
-      showToast('複製失敗，請直接拖曳上方按鈕到書籤列');
-    }
-  });
-
-  // Close modal on backdrop click or Escape
-  [dom.settingsModal, dom.bookmarkletModal, dom.cloudVaultModal].filter(Boolean).forEach((backdrop) => {
+  [dom.settingsModal, dom.cloudVaultModal].filter(Boolean).forEach((backdrop) => {
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop) {
         backdrop.classList.add('hidden');
@@ -5186,7 +3875,7 @@ function bindEvents() {
     });
   });
 
-  // Capture-phase ArrowLeft / ArrowRight (±5s) so native <video controls> doesn't double-jump
+  // Keyboard shortcuts (← / → ±5s, B toggle original, F fullscreen, [ / ] offset)
   window.addEventListener(
     'keydown',
     (ev) => {
@@ -5195,6 +3884,7 @@ function bindEvents() {
       const el = document.activeElement;
       const tag = el?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      if (state.headlessMode) return;
       if (state.mode !== 'youtube' && state.mode !== 'local' && state.mode !== 'direct' && state.mode !== 'hls') {
         return;
       }
@@ -5208,9 +3898,7 @@ function bindEvents() {
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       closeSettingsModal();
-      closeBookmarkletModal();
       closeCloudVaultModal();
-      if (state.cropMode) setCropMode(false);
       return;
     }
     const tag = document.activeElement?.tagName;
@@ -5226,8 +3914,6 @@ function bindEvents() {
       dom.offsetPlusBtn.click();
     }
   });
-
-  bindCropDragHandlers();
 }
 
 function handleIncomingQueryParams() {
@@ -5235,28 +3921,11 @@ function handleIncomingQueryParams() {
   const urlParam = params.get('url');
   const titleParam = params.get('title') || '';
   const modeParam = params.get('mode') || '';
-  const cropParam = params.get('crop') || '';
-
-  if (cropParam) {
-    const nums = cropParam.split(',').map(Number);
-    if (nums.length === 4 && nums.every((n) => Number.isFinite(n))) {
-      const [x1, y1, x2, y2] = nums;
-      const w = x2 - x1;
-      const h = y2 - y1;
-      if (w >= 0.1 && h >= 0.1 && w <= 1 && h <= 1) {
-        state.pendingCrop = { x: x1, y: y1, w, h };
-      }
-    }
-  }
 
   if (urlParam) {
     dom.videoUrlInput.value = urlParam;
     dom.clearUrlBtn.classList.remove('hidden');
-    if (modeParam === 'tab') {
-      loadFromUrl(urlParam, { providedTitle: titleParam });
-    } else {
-      loadFromUrl(urlParam, { providedTitle: titleParam });
-    }
+    loadFromUrl(urlParam, { providedTitle: titleParam, headless: modeParam === 'generate' });
   }
 }
 
@@ -5283,7 +3952,6 @@ function applyIncomingSyncHash() {
         updated = true;
       }
     }
-    // Strip secrets from URL bar immediately
     history.replaceState(null, '', window.location.pathname + window.location.search);
     if (updated) {
       saveSettingsToStorage();

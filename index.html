@@ -5,18 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com; media-src 'self' data: blob: https: http:; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://script.google.com https://script.googleusercontent.com https://noembed.com https://www.youtube.com https:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://player.bilibili.com https://embed.nicovideo.jp https://www.dailymotion.com; object-src 'none'; base-uri 'self';"
+    content="default-src 'self'; script-src 'self' https://www.youtube.com https://s.ytimg.com https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com; media-src 'self' data: blob: https: http:; connect-src 'self' https://generativelanguage.googleapis.com https://script.google.com https://script.googleusercontent.com https://noembed.com https://www.youtube.com https:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://player.bilibili.com https://embed.nicovideo.jp https://www.dailymotion.com; object-src 'none'; base-uri 'self';"
   />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <title>影譯字幕 — AI 影音即時翻譯播放器（日／英／韓 → 中文）</title>
-  <meta name="description" content="純前端個人專屬 AI 影片雙語字幕播放器：貼上網址自動鎖定主影片，或擷取任意 Chrome 分頁畫面，透過 Gemini API 背景預譯與即時語音翻譯繁體中文字幕。" />
+  <title>影譯字幕 — AI 影音字幕產生器＆雲端自動媒合播放器</title>
+  <meta name="description" content="純前端個人專屬 AI 影音字幕產生與播放器：貼上網址或讀取本機影音檔，免播放背景產生完整繁體中文字幕並自動存至 Google Drive，下次播放自動媒合套用！" />
   <meta name="theme-color" content="#0B0E14" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="preconnect" href="https://generativelanguage.googleapis.com" crossorigin />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=1.10.0" />
+  <link rel="stylesheet" href="./styles.css?v=2.0.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -27,17 +27,17 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.10.0</span>
+            <span class="version-tag">v2.0</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
-            <span id="statusText">待命中・貼上網址或擷取 Chrome 分頁即可開始</span>
+            <span id="statusText">待命中・貼上網址或拖曳影音檔即可產生／套用雲端中文字幕</span>
           </div>
         </div>
       </div>
 
       <div class="top-actions">
-        <label class="model-quick-wrap" title="切換背景預譯／分段即時翻譯模型">
+        <label class="model-quick-wrap" title="切換背景產生字幕使用的 AI 模型">
           <span class="sr-only">AI 模型</span>
           <select id="quickModelSelect" class="quick-select">
             <option value="gemini-3.5-flash-lite">⚡ 3.5 Flash-Lite（最省）</option>
@@ -51,7 +51,7 @@
           本月 NT$0.0
         </button>
 
-        <button type="button" class="icon-btn" id="cloudVaultBtn" title="管理 Google Drive 雲端字幕庫與自動媒合清單">
+        <button type="button" class="icon-btn" id="cloudVaultBtn" title="管理 Google Drive 雲端字幕庫與一鍵開啟影片套用字幕">
           <span>☁️</span>
           <span class="btn-label" id="cloudVaultBtnLabel">雲端字幕庫</span>
         </button>
@@ -60,19 +60,7 @@
           <span id="topTranscriptToggleLabel">◫ 收合時間軸</span>
         </button>
 
-        <button type="button" class="icon-btn" id="bookmarkletBtn" title="在任意網頁自動偵測最大主影片的書籤工具">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9"/>
-            <circle cx="12" cy="12" r="3"/>
-            <line x1="12" y1="2" x2="12" y2="5"/>
-            <line x1="12" y1="19" x2="12" y2="22"/>
-            <line x1="2" y1="12" x2="5" y2="12"/>
-            <line x1="19" y1="12" x2="22" y2="12"/>
-          </svg>
-          <span class="btn-label">抓主影片書籤</span>
-        </button>
-
-        <button type="button" class="icon-btn" id="settingsBtn" title="設定 Gemini API Key 與字幕偏好" aria-label="設定">
+        <button type="button" class="icon-btn" id="settingsBtn" title="設定 Gemini API Key 與 Google Drive 雲端字幕庫" aria-label="設定">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -94,23 +82,23 @@
             inputmode="url"
             id="videoUrlInput"
             class="url-input"
-            placeholder="貼上 YouTube / 影片網址（自動過濾側欄雜訊、鎖定主影片播放並背景翻譯字幕）..."
+            placeholder="貼上影片網址（YouTube、直連 .mp4 / .webm / .mp3 / .m4a）..."
           />
           <button type="button" class="clear-input-btn hidden" id="clearUrlBtn" aria-label="清空網址">✕</button>
         </div>
-        <button type="submit" class="primary-btn" id="loadUrlBtn">
-          <span>載入並翻譯</span>
+        <button type="submit" class="primary-btn" id="loadUrlBtn" title="載入影片並自動從雲端媒合套用字幕（若雲端尚無則背景自動產生）">
+          <span>▶ 載入並播放</span>
+        </button>
+        <button type="button" class="secondary-btn generate-url-btn" id="generateUrlSubBtn" title="不播放影片，直接背景產生完整中文字幕並自動上傳至 Google Drive 雲端（下次貼網址播放時自動套用！）">
+          <span>✨ 產生字幕存雲端</span>
         </button>
       </form>
 
       <div class="source-quick-actions">
-        <button type="button" class="secondary-btn tab-capture-btn" id="tabCaptureBtn" title="彈出置頂「3 秒同步緩衝劇院」實現 0.0 秒精準對嘴中文字幕（原分頁自動靜音且絕不暫停，也可一鍵切回輕量字幕條）">
-          <span>📺 同步劇院看網頁</span>
-        </button>
         <button type="button" class="secondary-btn local-file-btn" id="localFileBtn" title="讀取電腦裡的影片或音訊檔（MP4/MKV/WEBM/MOV/MP3/M4A/WAV），自動比對雲端字幕或背景產生完整字幕檔">
           <span>📁 讀取影音檔</span>
         </button>
-        <button type="button" class="secondary-btn import-sub-btn" id="importSubTopBtn" title="匯入既有的 .srt / .vtt / .ass 字幕檔，匯入後自動停用即時 AI 生成">
+        <button type="button" class="secondary-btn import-sub-btn" id="importSubTopBtn" title="匯入既有的 .srt / .vtt / .ass 字幕檔（外文字幕會自動轉成繁體中文並綁定存雲端）">
           <span>📥 匯入字幕檔</span>
         </button>
         <input
@@ -139,7 +127,7 @@
 
     <!-- Main Cinema Workspace -->
     <main class="workspace" id="workspace">
-      <!-- Left: Theater Player + Subtitle Dock -->
+      <!-- Left: Theater Player / Headless Workbench + Subtitle Dock -->
       <div class="player-column">
         <div class="player-stage" id="playerStage">
           <!-- Video Title & Mode Strip -->
@@ -149,7 +137,7 @@
               <span class="video-title" id="videoTitle">尚未載入影片</span>
             </div>
             <div class="stage-meta-right">
-              <span class="sub-mode-badge hidden" id="subSourceBadge">✅ 已匯入字幕（免即時生成）</span>
+              <span class="sub-mode-badge hidden" id="subSourceBadge">☁️ 雲端字幕就緒</span>
               <span class="lang-badge hidden" id="detectedLangBadge">日 → 中</span>
               <button type="button" class="mini-btn hidden" id="cloudSyncNowBtn" title="將目前字幕儲存至 Google Drive 雲端並綁定此影片">
                 ☁️ 存雲端
@@ -160,71 +148,16 @@
             </div>
           </div>
 
-          <!-- Tab Capture Special Toolbar (Crop Lock + Live Engine Selector) -->
-          <div class="capture-toolbar hidden" id="captureToolbar">
-            <div class="capture-left">
-              <span class="live-dot"></span>
-              <span class="capture-label">分頁即時翻譯中</span>
-              <div class="audio-meter" title="分頁收音量">
-                <div class="audio-meter-fill" id="audioMeterFill"></div>
-              </div>
-            </div>
-            <div class="capture-controls">
-              <button type="button" class="mini-btn active" id="captureSyncModeBtn" title="切換「📺 3 秒緩衝對嘴（0.0 秒精準同步）」或「🪟 原網頁直看（零延遲操作）」">
-                📺 3秒對嘴：開
-              </button>
-              <select id="captureDelaySelect" class="mini-select" title="調整影音同步緩衝秒數">
-                <option value="2">⏱ 2秒緩衝</option>
-                <option value="3" selected>⏱ 3秒緩衝（推薦）</option>
-                <option value="4">⏱ 4秒緩衝</option>
-                <option value="5">⏱ 5秒緩衝</option>
-              </select>
-              <select id="liveEngineSelect" class="mini-select" title="選擇即時翻譯引擎">
-                <option value="live-translate">🌐 3.5 Live Translate（連續極速同步・推薦）</option>
-                <option value="live">🚀 3.8 Live 極速同傳</option>
-                <option value="vad">⚡ 極速串流（短分段低延遲・最省）</option>
-              </select>
-              <button type="button" class="mini-btn pip-accent-mini" id="openPipFromCaptureBtn" title="彈出永遠置頂的 3 秒同步劇院／懸浮字幕視窗，直接留在原影片分頁上方、絕不自動暫停！">
-                📺 懸浮劇院
-              </button>
-              <button type="button" class="mini-btn" id="capturePauseBtn" title="暫停／繼續即時語音翻譯">
-                ⏸ 暫停
-              </button>
-              <button type="button" class="mini-btn" id="cropToggleBtn" title="在畫面上拖曳框選最大主影片範圍，隱藏側欄與雜訊">
-                ✂️ 框選鎖定主影片
-              </button>
-              <button type="button" class="mini-btn hidden" id="resetCropBtn" title="還原為完整分頁畫面">
-                ↺ 還原全畫面
-              </button>
-              <button type="button" class="mini-btn danger-mini" id="stopCaptureBtn">
-                ⏹ 停止擷取
-              </button>
-            </div>
-          </div>
-
-          <!-- Local Video/Audio File Toolbar (Look-Ahead 0s Sync + Streaming Real-Time + Full Memory Pre-Translate) -->
+          <!-- Local Video/Audio File Toolbar (0s Sync Full Subtitle Generation + Cloud Match) -->
           <div class="local-toolbar hidden" id="localMediaToolbar">
             <div class="capture-left">
               <span class="live-dot local-dot" id="localLiveDot"></span>
-              <span class="local-label" id="localModeLabel">超前同步預譯就緒（0 延遲）</span>
-              <span class="buffer-badge hidden" id="localBufferBadge" title="超前預譯緩衝進度">預譯中...</span>
-              <div class="audio-meter" title="影音檔預聽／收音量">
-                <div class="audio-meter-fill" id="localAudioMeterFill"></div>
-              </div>
+              <span class="local-label" id="localModeLabel">背景完整字幕引擎就緒（0 延遲同步）</span>
+              <span class="buffer-badge hidden" id="localBufferBadge" title="背景完整字幕進度">產生中...</span>
             </div>
             <div class="capture-controls">
-              <select id="localTranslateModeSelect" class="mini-select" title="選擇本機影音檔的翻譯方式">
-                <option value="lookahead">🚀 超前同步預譯（0 延遲・不限大小・推薦）</option>
-                <option value="realtime">🎙️ 邊播邊即時翻（極速串流）</option>
-                <option value="pretranslate">⚡ 整檔記憶體預譯（≤220MB）</option>
-              </select>
-              <select id="localLiveEngineSelect" class="mini-select hidden" title="選擇即時語音翻譯引擎">
-                <option value="live-translate">🌐 3.5 Live Translate（連續極速同步）</option>
-                <option value="live">🚀 3.8 Live 極速同傳</option>
-                <option value="vad">⚡ 極速串流（短分段低延遲）</option>
-              </select>
-              <button type="button" class="mini-btn active" id="localRealtimeToggleBtn" title="暫停或開啟本機影音檔翻譯">
-                🚀 超前預譯：開
+              <button type="button" class="mini-btn active" id="localRealtimeToggleBtn" title="暫停或繼續背景產生完整字幕">
+                ⏸ 暫停產生
               </button>
               <button type="button" class="mini-btn" id="localChangeFileBtn" title="開啟另一個影片或音訊檔案">
                 📂 換檔案
@@ -237,25 +170,68 @@
             <!-- Empty Welcome State -->
             <div class="empty-stage" id="emptyStage">
               <div class="empty-hero">
-                <div class="empty-badge">AI 雙語字幕劇院</div>
-                <h2>看日文、英文、韓文影片，不再怕沒字幕</h2>
-                <p>自動鎖定畫面主影片，支援 <strong>後台漸進預譯</strong> 與 <strong>任意 Chrome 分頁即時聽譯</strong>，讓中文翻譯直接出現在影片下方。</p>
+                <div class="empty-badge">AI 自動產字幕 × Google Drive 雲端自動媒合</div>
+                <h2>貼上網址或放入影音檔，自動產生繁體中文字幕並存雲端</h2>
+                <p>支援 <strong>免播放背景產生完整字幕</strong>、<strong>自動上傳雲端字幕庫</strong>，下次開啟同網址或同影音檔直接秒速套用、免重翻也免手動下載上傳！</p>
               </div>
               <div class="feature-grid">
                 <div class="feature-card">
-                  <div class="feature-icon">🎬</div>
-                  <h3>1. 貼上 YouTube 網址</h3>
-                  <p>自動過濾右側推薦清單、鎖定中間主影片；後台分段預譯時間軸，邊看邊翻譯、點字幕立刻跳轉。</p>
-                </div>
-                <div class="feature-card">
-                  <div class="feature-icon">🖥️</div>
-                  <h3>2. 擷取任意日文網頁分頁</h3>
-                  <p>日劇、動畫、新聞、Twitch、NicoNico 通通支援！可框選鎖定最大主影片畫面，即時翻出繁中字幕。</p>
+                  <div class="feature-icon">✨</div>
+                  <h3>1. 貼網址免播放・自動產字幕存雲端</h3>
+                  <p>貼上 YouTube 或直連影音網址點<strong>「✨ 產生字幕存雲端」</strong>，不需播放就能背景產生完整中文字幕並自動上傳歸檔。</p>
                 </div>
                 <div class="feature-card">
                   <div class="feature-icon">📁</div>
-                  <h3>3. 讀取本機影音檔 0 延遲同步</h3>
-                  <p>點上方「讀取影音檔」或直接拖曳 MP4 / MKV / MP3 / M4A / WAV 進來，自動啟動<strong>超前同步預譯</strong>，不限檔案大小都能精準對嘴！</p>
+                  <h3>2. 讀取影音檔・0 延遲精準對嘴</h3>
+                  <p>點擊或直接拖曳 MP4 / MKV / MP3 / M4A 進來，零記憶體高速抽音產生完整字幕，播放時 0.0 秒精準對嘴。</p>
+                </div>
+                <div class="feature-card">
+                  <div class="feature-icon">☁️</div>
+                  <h3>3. 雲端自動媒合・匯入外文也秒翻中文</h3>
+                  <p>下次播放自動從 Google Drive 套用對應字幕（$0 重複花費）；匯入外文 <code>.SRT</code> 亦自動翻成台灣繁中並綁定雲端。</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Headless Background Subtitle Generator Workbench (No Playback Mode!) -->
+            <div id="headlessSubStage" class="headless-stage hidden">
+              <div class="headless-backdrop" id="headlessBackdrop"></div>
+              <div class="headless-card">
+                <div class="headless-top">
+                  <span class="headless-pill" id="headlessModePill">✨ 免播放・背景產字幕中</span>
+                  <span class="headless-cloud-pill" id="headlessCloudPill">☁️ 完成後將自動上傳 Google Drive</span>
+                </div>
+                <div class="headless-media-row">
+                  <div class="headless-thumb-wrap" id="headlessThumbWrap">
+                    <img id="headlessThumbImg" class="headless-thumb hidden" alt="" />
+                    <div class="headless-thumb-fallback" id="headlessThumbFallback">🎬</div>
+                  </div>
+                  <div class="headless-info">
+                    <h3 id="headlessTitle">準備中...</h3>
+                    <div class="headless-url" id="headlessUrl"></div>
+                    <div class="headless-stats" id="headlessStats">等待開始產生完整中文字幕...</div>
+                  </div>
+                </div>
+                <div class="headless-progress-wrap">
+                  <div class="headless-progress-bar">
+                    <div class="headless-progress-fill" id="headlessProgressFill"></div>
+                  </div>
+                  <span class="headless-progress-pct" id="headlessProgressPct">0%</span>
+                </div>
+                <div class="headless-preview-box" id="headlessPreviewBox">
+                  <div class="headless-preview-zh" id="headlessPreviewZh">系統正自動偵測語音並翻譯成繁體中文字幕...</div>
+                  <div class="headless-preview-orig" id="headlessPreviewOrig"></div>
+                </div>
+                <div class="headless-actions">
+                  <button type="button" class="primary-btn" id="headlessPlayNowBtn">
+                    ▶ 立即播放並套用字幕
+                  </button>
+                  <button type="button" class="secondary-btn" id="headlessPauseBtn">
+                    ⏸ 暫停產生
+                  </button>
+                  <button type="button" class="secondary-btn" id="headlessExportBtn">
+                    ⬇ 匯出 .SRT
+                  </button>
                 </div>
               </div>
             </div>
@@ -267,7 +243,7 @@
             <div id="audioFileBackdrop" class="audio-file-backdrop hidden">
               <div class="audio-disc" id="audioDisc">🎵</div>
               <div class="audio-file-name" id="audioBackdropName">音訊檔案</div>
-              <div class="audio-file-sub" id="audioBackdropSub">按下下方播放鍵，立即開始即時語音翻譯</div>
+              <div class="audio-file-sub" id="audioBackdropSub">已自動背景產生字幕，按下播放即可 0 延遲同步</div>
             </div>
 
             <!-- Native HTML5 Video (Local file / Direct MP4 / HLS) -->
@@ -283,39 +259,20 @@
               allow="autoplay; fullscreen; picture-in-picture"
             ></iframe>
 
-            <!-- Tab Capture Mirrored Video with GPU Crop Wrapper -->
-            <div id="captureStage" class="capture-stage hidden">
-              <div id="captureVideoWrap" class="capture-video-wrap">
-                <video id="captureVideo" autoplay playsinline muted></video>
-              </div>
-              <!-- Interactive Drag-to-Crop Overlay -->
-              <div id="cropOverlay" class="crop-overlay hidden">
-                <div class="crop-hint">請在畫面上拖曳框選「主要影片區域」（放開滑鼠即自動放大鎖定）</div>
-                <div id="cropSelectionBox" class="crop-selection-box hidden"></div>
-              </div>
-            </div>
-
-            <!-- Webpage Fallback Overlay (for non-embeddable URLs) -->
+            <!-- Protected Webpage Notice Overlay (for CORS / anti-bot sites where background extraction is blocked) -->
             <div id="webpageFallback" class="webpage-fallback hidden">
               <div class="fallback-card">
-                <div class="fallback-icon">📺</div>
-                <h3>改用「3 秒同步緩衝劇院」0.0 秒精準對嘴（絕不暫停！）</h3>
-                <p id="webpageFallbackDesc">此網站禁止外部嵌入，且切離分頁時常會自動暫停。改用「3 秒同步緩衝劇院」自動把原分頁靜音、畫面與聲音同步緩衝 3 秒，讓 AI 提前翻完、達成真正 0.0 秒對嘴中文字幕：</p>
-                <ol class="fallback-steps">
-                  <li>點下方按鈕：自動開啟原影片網頁並彈出<strong>置頂懸浮同步視窗</strong></li>
-                  <li>在原網頁按「播放」後，點懸浮視窗的 <strong>「📺 選取影片分頁（3 秒緩衝・0 秒對嘴）」</strong>（勾選「分享分頁音訊」），3 秒後即可看 0.0 秒完美對嘴的中文字幕！（也可隨時一鍵切回輕量字幕條）</li>
-                </ol>
+                <div class="fallback-icon" id="webpageFallbackIcon">🔒</div>
+                <h3 id="webpageFallbackTitle">此網站受跨網域／防爬蟲保護，無法在背景抽取音軌</h3>
+                <p id="webpageFallbackDesc">純網頁無法直接讀取此網站的影片串流來背景產生字幕；但系統仍會自動為此網址比對 Google Drive 雲端字幕庫！</p>
                 <div class="fallback-actions">
-                  <button type="button" class="primary-btn" id="fallbackOpenAndPipBtn">
-                    📺 開啟原網頁＋3 秒對嘴劇院（推薦）
+                  <button type="button" class="primary-btn" id="fallbackImportSubBtn">
+                    📥 匯入字幕檔並綁定此網址存雲端
                   </button>
-                  <button type="button" class="secondary-btn" id="fallbackPipOnlyBtn">
-                    📺 已開原網頁・直接彈出劇院
+                  <button type="button" class="secondary-btn" id="fallbackLocalFileBtn">
+                    📁 改選本機影音檔（背景自動產字幕）
                   </button>
-                  <button type="button" class="secondary-btn" id="fallbackCaptureBtn">
-                    🖥️ 改在目前分頁同步播放
-                  </button>
-                  <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn hidden">
+                  <a id="openOriginalPageLink" href="#" target="_blank" rel="noopener noreferrer" class="secondary-btn">
                     ↗ 開啟原網頁
                   </a>
                 </div>
@@ -324,20 +281,20 @@
           </div>
 
           <!-- Subtitle Dock (Directly below the video; also floats inside Fullscreen) -->
-          <section class="subtitle-dock" id="subtitleDock" aria-live="polite" aria-label="即時中文字幕區">
+          <section class="subtitle-dock" id="subtitleDock" aria-live="polite" aria-label="中文字幕區">
             <!-- Pre-translation Segmented Timeline Progress -->
             <div class="pretrans-bar-wrap hidden" id="pretransBarWrap">
               <div class="pretrans-info">
-                <span id="pretransStatusText">準備後台預譯中...</span>
+                <span id="pretransStatusText">準備背景產生字幕中...</span>
                 <span class="pretrans-progress-count" id="pretransCountText">0/0 段</span>
               </div>
-              <div class="segment-track" id="segmentTrack" title="綠色代表已預譯完成、青色閃爍代表正在翻譯中（點擊可跳至該段時間）"></div>
+              <div class="segment-track" id="segmentTrack" title="綠色代表已完成、青色閃爍代表翻譯中（點擊可跳至該段時間）"></div>
             </div>
 
             <!-- Active Subtitle Display -->
             <div class="subtitle-display size-md" id="subtitleDisplay">
-              <div class="sub-zh" id="subZh">貼上影片網址或開啟分頁擷取，中文字幕會顯示在這裡</div>
-              <div class="sub-orig" id="subOrig">支援日文、英文、韓文與多國語言自動辨識並翻譯成台灣繁體中文</div>
+              <div class="sub-zh" id="subZh">貼上網址或拖曳影音檔，自動產生繁體中文字幕並同步雲端</div>
+              <div class="sub-orig" id="subOrig">自動偵測日文、英文、韓文與各國語音，一律翻譯成台灣繁體中文</div>
             </div>
 
             <!-- Subtitle Control Strip -->
@@ -370,23 +327,20 @@
               </div>
 
               <div class="ctrl-group">
-                <button type="button" class="ctrl-btn generate-sub-btn hidden" id="generateFullSubBtn" title="自動背景產生整部影片的完整 .srt 字幕檔並同步至雲端">
+                <button type="button" class="ctrl-btn generate-sub-btn hidden" id="generateFullSubBtn" title="背景產生整部影片的完整 .srt 字幕檔並自動上傳雲端">
                   ✨ 產生完整字幕
                 </button>
-                <button type="button" class="ctrl-btn" id="importSubBtn" title="匯入 .srt / .vtt / .ass 字幕檔，匯入後自動停用即時生成">
+                <button type="button" class="ctrl-btn" id="importSubBtn" title="匯入 .srt / .vtt / .ass 字幕檔，匯入後自動停用 AI 生成並同步雲端">
                   📥 匯入字幕
                 </button>
-                <button type="button" class="ctrl-btn hidden" id="pretransPauseBtn" title="暫停或繼續後台自動預譯">
-                  ⏸ 暫停預譯
+                <button type="button" class="ctrl-btn hidden" id="pretransPauseBtn" title="暫停或繼續背景產生字幕">
+                  ⏸ 暫停
                 </button>
                 <button type="button" class="ctrl-btn hidden" id="retransChunkBtn" title="重新翻譯目前播放所在的這一段字幕">
                   ↻ 重翻本段
                 </button>
                 <button type="button" class="ctrl-btn" id="exportSrtBtn" title="下載目前所有已翻譯字幕為 .srt 字幕檔">
                   ⬇ .SRT
-                </button>
-                <button type="button" class="ctrl-btn" id="floatingPipBtn" title="彈出永遠置頂的透明懸浮中文字幕條（看任意網頁或本機影片皆可用）">
-                  🪟 懸浮字幕
                 </button>
                 <button type="button" class="ctrl-btn" id="fullscreenBtn" title="全螢幕觀看（保留中文字幕，快捷鍵 F）">
                   ⛶ 全螢幕
@@ -415,7 +369,7 @@
         </div>
         <div class="transcript-list" id="transcriptList">
           <div class="transcript-empty">
-            載入影片後，已翻譯的雙語字幕會即時列在這裡。<br />點擊任一句即可跳轉到該秒數！
+            載入影片或背景產生字幕後，雙語字幕會即時列在這裡。<br />最新字幕在最上方，點擊任一句即可跳轉！
           </div>
         </div>
       </aside>
@@ -446,7 +400,7 @@
 
         <div class="field-row-2">
           <div class="field-group">
-            <label for="settingsModelSelect">後台預譯／分段翻譯模型</label>
+            <label for="settingsModelSelect">字幕翻譯 AI 模型</label>
             <select id="settingsModelSelect">
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（最省・超快・推薦）</option>
               <option value="gemini-3.8-flash">gemini-3.8-flash（均衡・快速）</option>
@@ -455,7 +409,7 @@
             </select>
           </div>
           <div class="field-group">
-            <label for="settingsTargetLang">翻譯目標語言（自動偵測任何語言一律翻中文）</label>
+            <label for="settingsTargetLang">翻譯目標語言（自動偵測外語一律翻中文）</label>
             <select id="settingsTargetLang">
               <option value="zh-TW">繁體中文（台灣用語・推薦）</option>
               <option value="zh-CN">简体中文</option>
@@ -465,7 +419,7 @@
 
         <div class="field-row-2">
           <div class="field-group">
-            <label for="settingsChunkSec">後台分段長度</label>
+            <label for="settingsChunkSec">分段長度</label>
             <select id="settingsChunkSec">
               <option value="30">30 秒（最快出字・時間軸最精準）</option>
               <option value="45">45 秒（推薦・同步與連貫最佳平衡）</option>
@@ -474,10 +428,10 @@
             </select>
           </div>
           <div class="field-group">
-            <label for="settingsPrefetchMode">後台預譯策略</label>
+            <label for="settingsPrefetchMode">背景產生策略</label>
             <select id="settingsPrefetchMode">
-              <option value="ahead3">隨播往後預譯 3 段（最省額度・推薦）</option>
-              <option value="full">自動持續預譯整部影片</option>
+              <option value="full">自動產生整部完整字幕並存雲端（推薦）</option>
+              <option value="ahead3">隨播往後預譯 3 段（省額度）</option>
               <option value="manual">僅預譯目前段落（手動翻下一段）</option>
             </select>
           </div>
@@ -501,7 +455,7 @@
 
           <label class="checkbox-row">
             <input type="checkbox" id="settingsAutoGenerateFull" checked />
-            <span>放入檔案或網址時，若雲端尚無字幕，自動背景產生完整字幕檔並存至雲端</span>
+            <span>放入檔案或網址時，若雲端尚無字幕，自動背景產生完整字幕檔並上傳雲端</span>
           </label>
 
           <div class="field-group">
@@ -528,7 +482,7 @@
               <button type="button" class="secondary-btn" id="testCloudBtn">測試雲端</button>
             </div>
             <div class="field-hint" id="cloudTestStatus">
-              字幕檔會以標準 <code>.srt</code> 存放在你的「我的雲端硬碟 &gt; AIs &gt; 影譯字幕雲端庫」，之後再開同影片或網址就會自動媒合匯入、免重翻！
+              字幕檔會以標準 <code>.srt</code> 存放在你的「我的雲端硬碟 &gt; AIs &gt; 影譯字幕雲端庫」，之後再開同影片或網址就會自動媒合套用、免重翻！
             </div>
           </div>
 
@@ -556,41 +510,6 @@
     </div>
   </div>
 
-  <!-- Bookmarklet Modal -->
-  <div class="modal-backdrop hidden" id="bookmarkletModal" role="dialog" aria-modal="true" aria-labelledby="bookmarkletTitle">
-    <div class="modal-card">
-      <div class="modal-header">
-        <h2 id="bookmarkletTitle">🎯 自動偵測「最大範圍主影片」書籤工具</h2>
-        <button type="button" class="modal-close" id="closeBookmarkletBtn" aria-label="關閉">✕</button>
-      </div>
-      <div class="modal-body">
-        <p class="modal-intro">
-          當你在 Chrome 瀏覽任何有好多影片連結的網頁（YouTube、日本新聞站、動畫站、論壇等），按一下這個書籤，它會自動計算頁面上每個 <code>&lt;video&gt;</code> 與 <code>&lt;iframe&gt;</code> 的像素面積，<strong>精準鎖定範圍最大的主影片</strong>並傳送過來翻譯！
-        </p>
-
-        <div class="bookmarklet-drag-zone">
-          <div class="drag-step-label">步驟 1：把下方按鈕「按住拖曳」到 Chrome 書籤列</div>
-          <a href="#" id="bookmarkletDragLink" class="bookmarklet-pill" draggable="true">
-            🎯 抓出主影片並翻譯
-          </a>
-          <div class="drag-step-hint">（按 <code>Ctrl + Shift + B</code> 可顯示 Chrome 書籤列）</div>
-        </div>
-
-        <div class="bookmarklet-how">
-          <strong>步驟 2：使用方式</strong>
-          <ul>
-            <li>在 YouTube / Vimeo / Bilibili / NicoNico / 直連影片網頁點書籤 → 自動抽離側欄雜訊，直接在本站播放主影片並開始翻譯！</li>
-            <li>在禁止外部嵌入的日文串流網站點書籤 → 自動記住主影片在畫面中的精準座標，跳轉後只要按「擷取分頁」就會<strong>自動裁切並放大鎖定該主影片</strong>！</li>
-          </ul>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="secondary-btn" id="copyBookmarkletBtn">複製書籤程式碼</button>
-        <button type="button" class="primary-btn" id="doneBookmarkletBtn">知道了</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Cloud Subtitle Vault Modal -->
   <div class="modal-backdrop hidden" id="cloudVaultModal" role="dialog" aria-modal="true" aria-labelledby="cloudVaultTitle">
     <div class="modal-card modal-card-wide">
@@ -603,7 +522,7 @@
       </div>
       <div class="modal-body">
         <div class="vault-toolbar">
-          <input type="search" id="cloudVaultSearch" class="panel-search" placeholder="搜尋已存雲端的影片名稱、檔名或 YouTube ID..." />
+          <input type="search" id="cloudVaultSearch" class="panel-search" placeholder="搜尋已存雲端的影片名稱、檔名或網址..." />
           <div class="vault-toolbar-actions">
             <button type="button" class="mini-btn" id="refreshCloudVaultBtn">↻ 重新整理</button>
             <a href="https://drive.google.com/drive/folders/1fB8QoQC3W7ux4lAdXpdmINdXuNIE3G7a" target="_blank" rel="noopener noreferrer" class="mini-btn" id="openDriveVaultLink">
@@ -625,6 +544,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.10.0"></script>
+  <script type="module" src="./app.js?v=2.0.0"></script>
 </body>
 </html>
