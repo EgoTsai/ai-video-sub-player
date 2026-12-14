@@ -363,6 +363,7 @@ const dom = {
   dlHelperBanner: $('dlHelperBanner'),
   dlHelperBannerText: $('dlHelperBannerText'),
   recheckDlHelperBtn: $('recheckDlHelperBtn'),
+  openLocalDlPageLink: $('openLocalDlPageLink'),
   openDlFolderBtn: $('openDlFolderBtn'),
   copyYtDlpCmdBtn: $('copyYtDlpCmdBtn'),
   dlForm: $('dlForm'),
@@ -3719,9 +3720,20 @@ async function openDownloadModal(prefillUrl = '') {
   if (candidate && dom.dlUrlInput) {
     dom.dlUrlInput.value = candidate;
   }
+  updateLocalDlPageLink();
   dom.downloadModal.classList.remove('hidden');
   await refreshDownloadHelperStatus();
   startDownloadPollingIfNeeded();
+}
+
+function updateLocalDlPageLink() {
+  if (!dom.openLocalDlPageLink) return;
+  const u = (dom.dlUrlInput?.value || '').trim();
+  const qs = new URLSearchParams();
+  if (u) qs.set('url', u);
+  if (state.pendingReferer) qs.set('referer', state.pendingReferer);
+  const qStr = qs.toString();
+  dom.openLocalDlPageLink.href = qStr ? `http://127.0.0.1:8788/?${qStr}` : 'http://127.0.0.1:8788/';
 }
 
 async function refreshDownloadHelperStatus() {
@@ -3749,8 +3761,8 @@ async function refreshDownloadHelperStatus() {
     dom.dlHelperStatePill.textContent = '⚪ 助手未啟動';
     dom.dlHelperBanner?.classList.remove('online');
     dom.dlHelperBannerText.innerHTML =
-      '<strong>本機高速下載助手目前未啟動</strong>：雙擊桌面 <code>影譯字幕下載助手</code> 捷徑即可下載 YouTube 與上千網站影片！<br />' +
-      '（若貼上的是 <code>.mp4</code>／<code>.webm</code>／<code>.m4a</code> 直連網址，不用開助手也可直接由瀏覽器下載）';
+      '<strong>本機下載助手尚未連線</strong>：請先雙擊桌面 <code>影譯字幕下載助手</code> 捷徑，再點「↻ 重新偵測助手」。<br />' +
+      '若已開啟仍未連線，請在網址列左上角點選 Chrome「允許存取本機網路」，或直接點 <strong>「↗ 開啟本機下載頁」</strong>（免授權直連）！';
     dom.openDlFolderBtn?.classList.add('hidden');
     renderDownloadJobsList();
   }
@@ -3764,11 +3776,7 @@ function startDownloadPollingIfNeeded() {
       return;
     }
     if (!state.dlHelperOnline) {
-      // Gently detect if user just double-clicked the desktop shortcut!
-      const h = await checkLocalDownloaderHealth(1000);
-      if (h.online) {
-        await refreshDownloadHelperStatus();
-      }
+      // Avoid repeatedly triggering Chrome's Local Network Access prompt while offline
       return;
     }
     await pollLocalDownloadJobs();
@@ -4040,6 +4048,7 @@ function bindEvents() {
   dom.closeDownloadModalBtn?.addEventListener('click', closeDownloadModal);
   dom.doneDownloadModalBtn?.addEventListener('click', closeDownloadModal);
   dom.recheckDlHelperBtn?.addEventListener('click', refreshDownloadHelperStatus);
+  dom.dlUrlInput?.addEventListener('input', updateLocalDlPageLink);
   dom.openDlFolderBtn?.addEventListener('click', () => revealLocalDownloadedFile(''));
   dom.dlForm?.addEventListener('submit', handleStartVideoDownload);
   dom.copyYtDlpCmdBtn?.addEventListener('click', async () => {

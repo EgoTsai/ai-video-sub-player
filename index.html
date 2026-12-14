@@ -27,7 +27,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <h1 class="brand-title">影譯字幕</h1>
-            <span class="version-tag">v1.5</span>
+            <span class="version-tag">v1.5.1</span>
           </div>
           <div class="status-row">
             <span class="status-dot idle" id="statusDot"></span>
@@ -616,6 +616,9 @@
           <div id="dlHelperBannerText">正在檢查本機高速下載助手（127.0.0.1:8788）...</div>
           <div class="dl-helper-actions">
             <button type="button" class="mini-btn" id="recheckDlHelperBtn">↻ 重新偵測助手</button>
+            <a href="http://127.0.0.1:8788/" target="_blank" rel="noopener noreferrer" class="mini-btn" id="openLocalDlPageLink" title="直接開啟本機下載助手頁面（完全不受 Chrome 本機網路權限限制）">
+              ↗ 開啟本機下載頁
+            </a>
             <button type="button" class="mini-btn hidden" id="openDlFolderBtn">📂 開啟下載資料夾</button>
             <button type="button" class="mini-btn" id="copyYtDlpCmdBtn" title="若在沒開助手的電腦，可複製 yt-dlp 指令自行下載">📋 複製下載指令</button>
           </div>
@@ -663,6 +666,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=1.5.0"></script>
+  <script type="module" src="./app.js?v=1.5.1"></script>
 </body>
 </html>

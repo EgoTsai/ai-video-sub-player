@@ -430,6 +430,15 @@ class DownloaderHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if path in ("/", "/index.html"):
+            html = STANDALONE_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
         if path == "/api/health":
             self._send_json(
                 200,
@@ -618,6 +627,112 @@ class DownloaderHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"ok": False, "error": "Not found"})
+
+
+STANDALONE_HTML = """<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>影譯字幕 — 本機高速影片下載助手</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family:"Noto Sans TC",system-ui,sans-serif; background:#0b0e14; color:#e2e8f0; }
+  .wrap { max-width:780px; margin:28px auto; padding:0 18px; }
+  .card { background:#131926; border:1px solid rgba(148,163,184,.22); border-radius:16px; padding:22px; box-shadow:0 16px 40px rgba(0,0,0,.45); }
+  h1 { margin:0 0 6px; font-size:20px; display:flex; align-items:center; gap:10px; }
+  .pill { font-size:12px; padding:3px 10px; border-radius:99px; background:rgba(16,185,129,.18); color:#6ee7b7; border:1px solid rgba(52,211,153,.4); }
+  .sub { font-size:13px; color:#94a3b8; margin:0 0 16px; line-height:1.5; }
+  input, select { width:100%; box-sizing:border-box; padding:11px 13px; border-radius:10px; background:#0b101b; border:1px solid rgba(148,163,184,.3); color:#f8fafc; font-size:14px; }
+  .row { display:flex; gap:10px; margin-top:10px; flex-wrap:wrap; }
+  .row select { flex:1; min-width:220px; }
+  button, a.btn { cursor:pointer; border:none; border-radius:10px; padding:10px 16px; font-weight:700; font-size:13.5px; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
+  .primary { background:linear-gradient(135deg,#14b8a6,#0ea5e9); color:#041c21; }
+  .sec { background:#1e293b; color:#e2e8f0; border:1px solid rgba(148,163,184,.25); }
+  .danger { background:rgba(244,63,94,.2); color:#fda4af; border:1px solid rgba(244,63,94,.35); }
+  .jobs { margin-top:20px; display:flex; flex-direction:column; gap:10px; }
+  .job { background:#0d1320; border:1px solid rgba(148,163,184,.2); border-radius:12px; padding:12px 14px; }
+  .job-top { display:flex; justify-content:space-between; gap:10px; align-items:center; }
+  .job-title { font-weight:700; font-size:13.5px; word-break:break-word; }
+  .bar { height:7px; border-radius:4px; background:rgba(255,255,255,.08); margin:8px 0; overflow:hidden; }
+  .fill { height:100%; background:linear-gradient(90deg,#14b8a6,#38bdf8); transition:width .25s; }
+  .meta { font-size:12px; color:#94a3b8; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .acts { display:flex; gap:6px; flex-wrap:wrap; }
+  .acts button, .acts a { padding:5px 10px; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>⬇️ 影譯字幕 本機高速影片下載助手 <span class="pill">🟢 運作中</span></h1>
+    <p class="sub" id="dirInfo">支援 YouTube 與上千網站，自動合併為標準 MP4 存入「下載\\影譯字幕下載」，下載完直接拖進影譯字幕網頁即可自動產生並雲端媒合字幕！</p>
+    <form id="f">
+      <input type="url" id="u" placeholder="貼上影片網址（YouTube、X、Bilibili、NicoNico、Vimeo、.m3u8、.mp4...）" required />
+      <div class="row">
+        <select id="q">
+          <option value="720" selected>720p MP4（推薦・下載快且適合產字幕）</option>
+          <option value="1080">1080p MP4（高畫質）</option>
+          <option value="best">最佳畫質 MP4</option>
+          <option value="480">480p MP4（極速省空間）</option>
+          <option value="audio">僅下載音訊 M4A（超小・極速翻譯）</option>
+        </select>
+        <button type="submit" class="primary">⬇️ 開始下載</button>
+        <button type="button" class="sec" id="openDir">📂 開啟下載資料夾</button>
+        <a href="https://egotsai.github.io/ai-video-sub-player/" target="_blank" class="sec btn">🎬 開啟影譯字幕</a>
+      </div>
+    </form>
+    <div class="jobs" id="jobs"></div>
+  </div>
+</div>
+<script>
+const p = new URLSearchParams(location.search);
+if (p.get('url')) document.getElementById('u').value = p.get('url');
+const refererParam = p.get('referer') || '';
+function fmtBytes(n){ if(!n)return''; if(n>=1e9)return(n/1e9).toFixed(2)+' GB'; if(n>=1e6)return(n/1e6).toFixed(1)+' MB'; return Math.round(n/1e3)+' KB'; }
+async function refresh(){
+  const r = await fetch('/api/jobs').then(x=>x.json());
+  if (r.downloadDir) document.getElementById('dirInfo').textContent = '儲存資料夾：' + r.downloadDir + '（下載完直接拖進影譯字幕即可 0 延遲自動產字幕！）';
+  const box = document.getElementById('jobs');
+  box.innerHTML = '';
+  for (const j of (r.jobs || [])) {
+    const el = document.createElement('div');
+    el.className = 'job';
+    const active = ['queued','probing','downloading','merging'].includes(j.status);
+    el.innerHTML = '<div class="job-top"><div class="job-title"></div><span class="pill"></span></div>' +
+      (active ? '<div class="bar"><div class="fill" style="width:'+Math.max(4,j.percent||0)+'%"></div></div>' : '') +
+      '<div class="meta"><span class="mtxt"></span><div class="acts"></div></div>';
+    el.querySelector('.job-title').textContent = j.fileName || j.title || j.url;
+    const stMap = {queued:'排隊中',probing:'解析中...',downloading:'下載中 '+(j.percent||0)+'%',merging:'合併 MP4 中...',done:'✅ 完成',error:'❌ 失敗',cancelled:'已取消'};
+    el.querySelector('.pill').textContent = stMap[j.status] || j.status;
+    el.querySelector('.mtxt').textContent = j.status==='error' ? j.error : [fmtBytes(j.fileSize||j.downloadedBytes), j.speed, j.eta ? '剩餘 '+j.eta : ''].filter(Boolean).join(' · ');
+    const acts = el.querySelector('.acts');
+    if (active) {
+      const b = document.createElement('button'); b.className='danger'; b.textContent='取消';
+      b.onclick = async () => { await fetch('/api/cancel/'+j.id,{method:'POST'}); refresh(); };
+      acts.appendChild(b);
+    }
+    if (j.status==='done') {
+      const b = document.createElement('button'); b.className='primary'; b.textContent='📂 在資料夾中顯示';
+      b.onclick = () => fetch('/api/reveal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jobId:j.id})});
+      acts.appendChild(b);
+    }
+    box.appendChild(el);
+  }
+}
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const url = document.getElementById('u').value.trim();
+  const quality = document.getElementById('q').value;
+  if (!url) return;
+  await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,quality,referer:refererParam})});
+  refresh();
+};
+document.getElementById('openDir').onclick = () => fetch('/api/reveal',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+refresh();
+setInterval(refresh, 1200);
+</script>
+</body>
+</html>"""
 
 
 def main() -> None:
