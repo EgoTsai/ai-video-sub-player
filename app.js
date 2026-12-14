@@ -15,20 +15,21 @@ import {
   translateAudioSegmentWithTimestamps,
   testGeminiApiKey,
   redactSecrets,
-} from './gemini-client.js?v=3.1.0';
+} from './gemini-client.js?v=3.2.0';
 import {
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=3.1.0';
+} from './audio-capture.js?v=3.2.0';
 import {
   serializeCuesToSrt,
   computeLocalFileFingerprint,
   idbSaveSubtitle,
   idbGetSubtitle,
   idbDeleteSubtitle,
-} from './subtitle-io.js?v=3.1.0';
-import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=3.1.0';
+  idbGetAllSubtitles,
+} from './subtitle-io.js?v=3.2.0';
+import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=3.2.0';
 import {
   isCloudConfigured,
   testCloudVaultConnection,
@@ -39,8 +40,8 @@ import {
   deleteCloudSubtitle,
   generateRandomCloudToken,
   buildGasVaultScriptTemplate,
-} from './cloud-sync.js?v=3.1.0';
-import { SilentSubtitleExtractor } from './silent-extractor.js?v=3.1.0';
+} from './cloud-sync.js?v=3.2.0';
+import { SilentSubtitleExtractor } from './silent-extractor.js?v=3.2.0';
 
 // ============================================================================
 // Constants & Default Settings
@@ -607,7 +608,7 @@ function renderUsage() {
   dom.usageStatsText.textContent = `本月已呼叫 ${state.usage.calls} 次 · 估算花費 $${state.usage.usd.toFixed(4)}（約 NT$${twd.toFixed(1)}）`;
 }
 
-function saveSubtitleCache({ complete = null, syncCloud = false, forceCloud = false } = {}) {
+function saveSubtitleCache({ complete = null, syncCloud = false, forceCloud = false, cloudSynced = null } = {}) {
   if (!state.cacheKey || state.cues.length === 0) return;
   const doneIndices = state.segments.filter((s) => s.status === 'done').map((s) => s.index);
   const isComplete =
@@ -616,6 +617,14 @@ function saveSubtitleCache({ complete = null, syncCloud = false, forceCloud = fa
       : Boolean(
           state.completeSubtitleLock ||
             (state.segments.length > 0 && state.segments.every((s) => s.status === 'done'))
+        );
+  const isCloudSynced =
+    typeof cloudSynced === 'boolean'
+      ? cloudSynced
+      : Boolean(
+          state.subtitleSource === 'cloud-complete' &&
+            state.cloudSyncedCueCount >= state.cues.length &&
+            state.cloudSyncedCueCount > 0
         );
 
   const payload = {
@@ -630,6 +639,7 @@ function saveSubtitleCache({ complete = null, syncCloud = false, forceCloud = fa
     chunkSec: state.settings.chunkSec,
     detectedLang: state.detectedLang,
     complete: isComplete,
+    cloudSynced: isCloudSynced,
     source: state.subtitleSource,
     doneIndices,
     cues: state.cues,
@@ -663,7 +673,10 @@ function saveSubtitleCache({ complete = null, syncCloud = false, forceCloud = fa
   updateSubtitleSourceBadgeUI();
 
   if ((syncCloud || forceCloud) && isCloudConfigured(state.settings)) {
-    syncCurrentSubtitlesToCloud({ complete: isComplete, silent: !forceCloud });
+    syncCurrentSubtitlesToCloud({
+      complete: isComplete,
+      silent: !(forceCloud || isComplete),
+    });
   }
 }
 
@@ -688,10 +701,12 @@ async function syncCurrentSubtitlesToCloud({ complete = false, silent = true } =
     return false;
   }
 
+  const isFinalComplete = Boolean(complete || state.completeSubtitleLock);
+
   // Queue latest upload if another sync is already in flight so 100% completion is NEVER dropped!
   if (state.cloudSyncInFlight) {
     state.pendingCloudSync = {
-      complete: Boolean(complete || state.pendingCloudSync?.complete),
+      complete: Boolean(isFinalComplete || state.pendingCloudSync?.complete),
       silent: Boolean(silent && (state.pendingCloudSync?.silent ?? true)),
     };
     return false;
@@ -704,37 +719,55 @@ async function syncCurrentSubtitlesToCloud({ complete = false, silent = true } =
   updateSubtitleSourceBadgeUI();
 
   try {
-    const res = await saveCloudSubtitle(state.settings, {
-      mediaKey: state.cacheKey,
-      fingerprint: state.mediaIdentity?.fingerprint || '',
-      videoId: '',
-      canonicalUrl: '',
-      mediaType: 'local',
-      title: dom.videoTitle?.textContent || state.mediaIdentity?.fileName || state.cacheKey,
-      fileName: state.mediaIdentity?.fileName || '',
-      fileSize: state.mediaIdentity?.fileSize || 0,
-      duration: state.duration || dom.nativeVideo?.duration || 0,
-      targetLang: state.settings.targetLang,
-      detectedLang: state.detectedLang,
-      cues: state.cues,
-      complete: Boolean(complete || state.completeSubtitleLock),
-      chunkSec: state.settings.chunkSec,
-      doneIndices,
-      source: state.subtitleSource || 'ai-full',
-    });
+    const res = await saveCloudSubtitle(
+      state.settings,
+      {
+        mediaKey: state.cacheKey,
+        fingerprint: state.mediaIdentity?.fingerprint || '',
+        videoId: '',
+        canonicalUrl: '',
+        mediaType: 'local',
+        title: dom.videoTitle?.textContent || state.mediaIdentity?.fileName || state.cacheKey,
+        fileName: state.mediaIdentity?.fileName || '',
+        fileSize: state.mediaIdentity?.fileSize || 0,
+        duration: state.duration || dom.nativeVideo?.duration || 0,
+        targetLang: state.settings.targetLang,
+        detectedLang: state.detectedLang,
+        cues: state.cues,
+        complete: isFinalComplete,
+        chunkSec: state.settings.chunkSec,
+        doneIndices,
+        source: state.subtitleSource || 'ai-full',
+      },
+      { retries: isFinalComplete ? 2 : 1 }
+    );
     if (myToken !== state.sessionToken) return false;
     if (res?.ok) {
       state.cloudSyncedCueCount = cueSnapshotLen;
       if (res.folderUrl) state.cloudFolderUrl = res.folderUrl;
-      if (!silent) {
-        showToast(`☁️ 已儲存至 Google Drive「影譯字幕雲端庫」（${cueSnapshotLen} 句）`);
+      if (isFinalComplete) {
+        state.subtitleSource = 'cloud-complete';
+        saveSubtitleCache({ complete: true, syncCloud: false, cloudSynced: true });
+        setStatus('ready', `☁️ 完整字幕已自動上傳雲端（${cueSnapshotLen} 句）`);
+        if (dom.pretransStatusText) {
+          dom.pretransStatusText.textContent =
+            '✅ 完整字幕已自動上傳至 Google Drive！下次開啟此檔案將自動媒合套用';
+        }
+        updateLocalToolbarUI();
+        updateSubtitleSourceBadgeUI();
+      }
+      if (!silent || isFinalComplete) {
+        showToast(`☁️ 完整字幕已自動上傳至 Google Drive「影譯字幕雲端庫」（${cueSnapshotLen} 句）！`, 4200);
       }
       return true;
     }
+    if (!silent || isFinalComplete) {
+      showToast(`⚠️ 完整字幕已存本機，但自動上傳雲端未成功（可點「☁️ 存雲端」重試）`, 4500);
+    }
     return false;
   } catch (err) {
-    if (!silent) {
-      showToast(`雲端儲存失敗：${err.message}`, 4500);
+    if (myToken === state.sessionToken && (!silent || isFinalComplete)) {
+      showToast(`⚠️ 自動上傳雲端失敗：${redactSecrets(err.message || '連線異常')}（可點「☁️ 存雲端」重試）`, 5000);
     }
     return false;
   } finally {
@@ -746,6 +779,123 @@ async function syncCurrentSubtitlesToCloud({ complete = false, silent = true } =
       state.pendingCloudSync = null;
       syncCurrentSubtitlesToCloud(next);
     }
+  }
+}
+
+let pendingAutoUploadRunning = false;
+
+/**
+ * Automatically scans locally cached complete subtitles (IndexedDB + legacy localStorage)
+ * that haven't been synced to Google Drive yet, and uploads them silently in the background.
+ */
+async function autoUploadPendingCompleteSubtitlesToCloud() {
+  if (pendingAutoUploadRunning || !isCloudConfigured(state.settings)) return;
+  pendingAutoUploadRunning = true;
+
+  try {
+    const recordsMap = new Map();
+    const idbList = await idbGetAllSubtitles().catch(() => []);
+    for (const rec of idbList) {
+      if (rec && rec.mediaKey) recordsMap.set(rec.mediaKey, rec);
+    }
+
+    // Also inspect legacy localStorage cache index if any complete records were only stored there
+    try {
+      const legacyIdx = JSON.parse(localStorage.getItem(STORAGE_KEYS.cacheIndex) || '[]');
+      if (Array.isArray(legacyIdx)) {
+        for (const k of legacyIdx) {
+          if (!k || recordsMap.has(k)) continue;
+          const rec = loadLegacySubtitleCache(k);
+          if (rec && rec.mediaKey) recordsMap.set(rec.mediaKey, rec);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    const unsyncedComplete = Array.from(recordsMap.values()).filter(
+      (rec) =>
+        rec &&
+        rec.complete === true &&
+        rec.cloudSynced !== true &&
+        Array.isArray(rec.cues) &&
+        rec.cues.length > 0 &&
+        rec.mediaKey
+    );
+
+    if (unsyncedComplete.length === 0) return;
+
+    let uploadedCount = 0;
+    for (const rec of unsyncedComplete) {
+      if (!isCloudConfigured(state.settings)) break;
+      if (rec.mediaKey === state.cacheKey && state.cloudSyncInFlight) continue;
+      try {
+        // Check if cloud already has an equal-or-better complete copy to avoid redundant Drive writes
+        const existing = await matchCloudSubtitle(state.settings, {
+          mediaKey: rec.mediaKey,
+          fingerprint: rec.fingerprint || '',
+          fileName: rec.fileName || '',
+          fileSize: rec.fileSize || 0,
+          targetLang: rec.targetLang || state.settings.targetLang || 'zh-TW',
+        }).catch(() => ({ found: false }));
+
+        if (
+          existing?.found &&
+          existing.complete &&
+          Array.isArray(existing.cues) &&
+          existing.cues.length >= rec.cues.length
+        ) {
+          await idbSaveSubtitle({ ...rec, cloudSynced: true, source: 'cloud-complete' });
+          if (state.cacheKey === rec.mediaKey) {
+            state.cloudSyncedCueCount = Math.max(state.cloudSyncedCueCount, rec.cues.length);
+            state.subtitleSource = 'cloud-complete';
+            updateSubtitleSourceBadgeUI();
+          }
+          continue;
+        }
+
+        const res = await saveCloudSubtitle(
+          state.settings,
+          {
+            mediaKey: rec.mediaKey,
+            fingerprint: rec.fingerprint || '',
+            mediaType: 'local',
+            title: rec.title || rec.fileName || rec.mediaKey,
+            fileName: rec.fileName || '',
+            fileSize: Number(rec.fileSize) || 0,
+            duration: Number(rec.duration) || 0,
+            targetLang: rec.targetLang || state.settings.targetLang || 'zh-TW',
+            detectedLang: rec.detectedLang || '',
+            cues: rec.cues,
+            complete: true,
+            chunkSec: Number(rec.chunkSec) || state.settings.chunkSec,
+            doneIndices: Array.isArray(rec.doneIndices) ? rec.doneIndices : [],
+            source: 'ai-auto-sync',
+          },
+          { retries: 1 }
+        );
+
+        if (res?.ok) {
+          uploadedCount += 1;
+          if (res.folderUrl) state.cloudFolderUrl = res.folderUrl;
+          await idbSaveSubtitle({ ...rec, cloudSynced: true, source: 'cloud-complete' });
+          if (state.cacheKey === rec.mediaKey) {
+            state.cloudSyncedCueCount = Math.max(state.cloudSyncedCueCount, rec.cues.length);
+            state.subtitleSource = 'cloud-complete';
+            setStatus('ready', `☁️ 完整字幕已自動上傳雲端（${rec.cues.length} 句）`);
+            updateSubtitleSourceBadgeUI();
+          }
+        }
+      } catch {
+        // Leave cloudSynced unset so it retries next time
+      }
+    }
+
+    if (uploadedCount > 0) {
+      showToast(`☁️ 已自動將 ${uploadedCount} 份本機完整字幕補上傳至 Google Drive 雲端字幕庫！`, 4800);
+    }
+  } finally {
+    pendingAutoUploadRunning = false;
   }
 }
 
@@ -769,15 +919,31 @@ async function lookupBestCachedSubtitle(identity, legacyKey = '') {
 
   const cloudHas = Boolean(cloudRes?.found && Array.isArray(cloudRes.cues) && cloudRes.cues.length > 0);
   const localHas = Boolean(localRec && Array.isArray(localRec.cues) && localRec.cues.length > 0);
+  const cloudIsComplete = Boolean(cloudHas && cloudRes.complete);
+  const localIsComplete = Boolean(localHas && localRec.complete);
 
   if (cloudRes?.folderUrl) {
     state.cloudFolderUrl = cloudRes.folderUrl;
   }
 
-  if (cloudHas && (!localHas || cloudRes.complete || cloudRes.cues.length >= localRec.cues.length)) {
+  // If local already has a complete subtitle that cloud is missing, incomplete on, or shorter than -> use local AND auto-upload!
+  if (localIsComplete && (!cloudIsComplete || localRec.cues.length > cloudRes.cues.length)) {
+    return {
+      from: 'local',
+      complete: true,
+      cues: localRec.cues,
+      duration: Number(localRec.duration) || 0,
+      detectedLang: localRec.detectedLang || '',
+      chunkSec: Number(localRec.chunkSec) || 0,
+      doneIndices: Array.isArray(localRec.doneIndices) ? localRec.doneIndices : [],
+      needsCloudUpload: Boolean(isCloudConfigured(state.settings)),
+    };
+  }
+
+  if (cloudHas && (!localHas || cloudIsComplete || cloudRes.cues.length >= localRec.cues.length)) {
     return {
       from: 'cloud',
-      complete: Boolean(cloudRes.complete),
+      complete: cloudIsComplete,
       cues: cloudRes.cues,
       duration: Number(cloudRes.meta?.duration) || 0,
       detectedLang: cloudRes.meta?.detectedLang || '',
@@ -790,13 +956,13 @@ async function lookupBestCachedSubtitle(identity, legacyKey = '') {
   if (localHas) {
     return {
       from: 'local',
-      complete: Boolean(localRec.complete),
+      complete: localIsComplete,
       cues: localRec.cues,
       duration: Number(localRec.duration) || 0,
       detectedLang: localRec.detectedLang || '',
       chunkSec: Number(localRec.chunkSec) || 0,
       doneIndices: Array.isArray(localRec.doneIndices) ? localRec.doneIndices : [],
-      needsCloudUpload: Boolean(isCloudConfigured(state.settings) && !cloudHas && localRec.complete),
+      needsCloudUpload: Boolean(isCloudConfigured(state.settings) && localIsComplete),
     };
   }
 
@@ -857,13 +1023,21 @@ function applyMatchedSubtitles({
     state.cloudSyncedCueCount = state.cues.length;
     setStatus('ready', `☁️ 雲端自動媒合成功・已自動套用 ${state.cues.length} 句完整字幕（$0）`);
     showToast(`☁️ 雲端自動媒合成功！已套用 ${state.cues.length} 句中文字幕（免重翻）`, 4200);
+  } else if (syncToCloud && isCloudConfigured(state.settings)) {
+    setStatus('working', `☁️ 已套用本機完整字幕（${state.cues.length} 句），正在自動上傳雲端...`);
+    showToast(`⚡ 已套用本機完整字幕（${state.cues.length} 句），自動上傳雲端中...`, 3200);
   } else {
     setStatus('ready', `✅ 已套用本機完整字幕（${state.cues.length} 句・$0）`);
     showToast(`⚡ 已自動套用完整字幕（${state.cues.length} 句）`, 3600);
   }
 
   if (state.cacheKey) {
-    saveSubtitleCache({ complete: true, syncCloud: syncToCloud });
+    saveSubtitleCache({
+      complete: true,
+      syncCloud: syncToCloud,
+      forceCloud: Boolean(syncToCloud),
+      cloudSynced: source === 'cloud-complete',
+    });
   }
 }
 
@@ -1510,15 +1684,19 @@ async function runPreTranslationLoop(token) {
       if (allDone) {
         state.fullSubGenActive = false;
         state.completeSubtitleLock = true;
-        state.subtitleSource = isCloudConfigured(state.settings) ? 'cloud-complete' : 'local-complete';
-        dom.pretransStatusText.textContent = isCloudConfigured(state.settings)
-          ? '✅ 完整字幕產生完成並已自動上傳至 Google Drive！下次開啟此檔案將自動媒合套用'
+        const hasCloud = isCloudConfigured(state.settings);
+        state.subtitleSource = 'local-complete';
+        dom.pretransStatusText.textContent = hasCloud
+          ? '☁️ 完整字幕產生完成，正在自動上傳至 Google Drive 雲端字幕庫...'
           : '✅ 全片完整字幕產生完成！設定 Google Drive 可自動同步雲端並跨裝置媒合';
-        setStatus('ready', `✅ 完整字幕已就緒（共 ${state.cues.length} 句・已存雲端）`);
-        saveSubtitleCache({ complete: true, syncCloud: true });
-        if (isCloudConfigured(state.settings)) {
-          showToast(`🎉 完整中文字幕產生完成（${state.cues.length} 句），已自動上傳雲端並綁定指紋！`, 5000);
-        } else {
+        setStatus(
+          hasCloud ? 'working' : 'ready',
+          hasCloud
+            ? `☁️ 完整字幕完成（${state.cues.length} 句），正在自動上傳雲端...`
+            : `✅ 完整字幕已就緒（共 ${state.cues.length} 句・已存本機）`
+        );
+        saveSubtitleCache({ complete: true, syncCloud: hasCloud, forceCloud: hasCloud, cloudSynced: false });
+        if (!hasCloud) {
           showToast(`🎉 完整中文字幕產生完成（${state.cues.length} 句），之後開啟本檔案將直接套用！`, 4500);
         }
       } else if (state.segments.length > 0) {
@@ -1750,18 +1928,21 @@ async function startLocalScoutPipeline(startSec = null, { fullScan = null } = {}
         }
         state.fullSubGenActive = false;
         state.completeSubtitleLock = true;
-        state.subtitleSource = isCloudConfigured(state.settings) ? 'cloud-complete' : 'local-complete';
+        const hasCloud = isCloudConfigured(state.settings);
+        state.subtitleSource = 'local-complete';
         stopLocalLookAheadPipeline();
-        saveSubtitleCache({ complete: true, syncCloud: true });
+        saveSubtitleCache({ complete: true, syncCloud: hasCloud, forceCloud: hasCloud, cloudSynced: false });
         updateLocalToolbarUI();
         updateSubtitleSourceBadgeUI();
-        setStatus('ready', `✅ 全片完整字幕產生完成（${state.cues.length} 句・已存雲端）`);
-        showToast(
-          isCloudConfigured(state.settings)
-            ? `🎉 全片字幕掃描完成（${state.cues.length} 句）並已自動上傳至 Google Drive 雲端！`
-            : `🎉 全片字幕掃描完成（${state.cues.length} 句），之後開啟將自動套用！`,
-          5000
+        setStatus(
+          hasCloud ? 'working' : 'ready',
+          hasCloud
+            ? `☁️ 全片完整字幕完成（${state.cues.length} 句），正在自動上傳雲端...`
+            : `✅ 全片完整字幕產生完成（${state.cues.length} 句・已存本機）`
         );
+        if (!hasCloud) {
+          showToast(`🎉 全片字幕掃描完成（${state.cues.length} 句），之後開啟將自動套用！`, 5000);
+        }
       };
       setTimeout(finalizeWhenDrained, 500);
     },
@@ -2191,6 +2372,18 @@ function saveSettingsFromModal() {
   applySettingsToUI();
   closeSettingsModal();
   showToast('✅ 設定已儲存');
+
+  if (isCloudConfigured(state.settings)) {
+    if (
+      state.mode === 'local' &&
+      state.completeSubtitleLock &&
+      state.cues.length > 0 &&
+      state.cloudSyncedCueCount < state.cues.length
+    ) {
+      syncCurrentSubtitlesToCloud({ complete: true, silent: false });
+    }
+    autoUploadPendingCompleteSubtitlesToCloud();
+  }
 
   if (state.settings.apiKey && !state.completeSubtitleLock && state.mode === 'local') {
     if (state.localLookAheadEngine === 'none' || prevLang !== state.settings.targetLang) {
@@ -3266,6 +3459,13 @@ function init() {
   bindEvents();
 
   state.syncTimer = setInterval(syncSubtitleLoop, 60);
+
+  // Automatically sync any previously completed local subtitles to Google Drive
+  if (isCloudConfigured(state.settings)) {
+    setTimeout(() => {
+      autoUploadPendingCompleteSubtitlesToCloud();
+    }, 1200);
+  }
 }
 
 init();

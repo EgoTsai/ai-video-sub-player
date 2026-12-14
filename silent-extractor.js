@@ -15,23 +15,23 @@
 import {
   translateAudioSegmentWithTimestamps,
   redactSecrets,
-} from './gemini-client.js?v=3.1.0';
+} from './gemini-client.js?v=3.2.0';
 import {
   LocalLookAheadScout,
   decodeLocalMediaAudio,
   sliceLocalAudioToWavBase64,
-} from './audio-capture.js?v=3.1.0';
+} from './audio-capture.js?v=3.2.0';
 import {
   computeLocalFileFingerprint,
   idbSaveSubtitle,
   idbGetSubtitle,
-} from './subtitle-io.js?v=3.1.0';
-import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=3.1.0';
+} from './subtitle-io.js?v=3.2.0';
+import { Mp4AudioExtractor } from './mp4-audio-extractor.js?v=3.2.0';
 import {
   isCloudConfigured,
   matchCloudSubtitle,
   saveCloudSubtitle,
-} from './cloud-sync.js?v=3.1.0';
+} from './cloud-sync.js?v=3.2.0';
 
 const MEMORY_DECODE_CAP = 160 * 1024 * 1024; // 160 MB
 const MAX_PARALLEL_WORKERS = 3;
@@ -284,7 +284,7 @@ export class SilentSubtitleExtractor {
     }
   }
 
-  async _saveLocalIdb(job, settings, { complete = false, doneIndices = [] } = {}) {
+  async _saveLocalIdb(job, settings, { complete = false, doneIndices = [], cloudSynced = false } = {}) {
     if (!job.mediaIdentity || job.cues.length === 0) return;
     try {
       await idbSaveSubtitle({
@@ -299,7 +299,8 @@ export class SilentSubtitleExtractor {
         chunkSec: Number(settings.chunkSec) || 45,
         detectedLang: job.detectedLang || '',
         complete: Boolean(complete),
-        source: complete ? 'local-complete' : 'ai-generating',
+        cloudSynced: Boolean(cloudSynced || job.cloudSaved),
+        source: cloudSynced || job.cloudSaved ? 'cloud-complete' : complete ? 'local-complete' : 'ai-generating',
         doneIndices,
         cues: job.cues,
       });
@@ -423,6 +424,13 @@ export class SilentSubtitleExtractor {
           doneIndices: localHit.doneIndices || [],
         });
         if (job.cancelled) return;
+        if (up.ok) {
+          await this._saveLocalIdb(job, settings, {
+            complete: true,
+            doneIndices: localHit.doneIndices || [],
+            cloudSynced: true,
+          });
+        }
         job.progressPct = 100;
         job.status = 'done';
         job.statusText = up.ok
@@ -519,6 +527,9 @@ export class SilentSubtitleExtractor {
 
       const uploadRes = await this._uploadToCloud(job, settings, { complete: true, doneIndices });
       if (job.cancelled) return;
+      if (uploadRes.ok) {
+        await this._saveLocalIdb(job, settings, { complete: true, doneIndices, cloudSynced: true });
+      }
 
       job.progressPct = 100;
       job.status = 'done';

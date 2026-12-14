@@ -10,7 +10,7 @@
  * with Google Apps Script Web Apps (simple CORS request -> direct JSON response!).
  */
 
-import { parseSubtitleFile, serializeCuesToSrt } from './subtitle-io.js?v=3.1.0';
+import { parseSubtitleFile, serializeCuesToSrt } from './subtitle-io.js?v=3.2.0';
 
 function cleanEndpoint(url) {
   return String(url || '').trim().replace(/\/+$/, '');
@@ -53,7 +53,7 @@ async function callCloudGet(settings, params, { timeoutMs = 12000 } = {}) {
   }
 }
 
-async function callCloudPost(settings, body, { timeoutMs = 25000 } = {}) {
+async function callCloudPost(settings, body, { timeoutMs = 35000 } = {}) {
   const endpoint = cleanEndpoint(settings?.cloudSyncUrl);
   const token = String(settings?.cloudSyncToken || '').trim();
   if (!endpoint || !token) throw new Error('尚未設定 Google Drive 雲端同步端點與密鑰');
@@ -144,8 +144,9 @@ export async function matchCloudSubtitle(settings, query) {
 
 /**
  * Save a subtitle (.srt) + matching metadata into Google Drive (`我的雲端硬碟 > AIs > 影譯字幕雲端庫`).
+ * Automatically retries transient network / Apps Script cold-start errors up to `retries` times.
  */
-export async function saveCloudSubtitle(settings, payload) {
+export async function saveCloudSubtitle(settings, payload, { retries = 2 } = {}) {
   if (!isCloudConfigured(settings)) return { ok: false, skipped: true };
   const srtText =
     typeof payload.srtText === 'string' && payload.srtText.trim()
@@ -153,7 +154,7 @@ export async function saveCloudSubtitle(settings, payload) {
       : serializeCuesToSrt(payload.cues || [], { includeOriginal: true });
   if (!srtText) return { ok: false, skipped: true };
 
-  return callCloudPost(settings, {
+  const requestBody = {
     action: 'save',
     mediaKey: payload.mediaKey,
     fingerprint: payload.fingerprint || '',
@@ -172,7 +173,24 @@ export async function saveCloudSubtitle(settings, payload) {
     doneIndices: Array.isArray(payload.doneIndices) ? payload.doneIndices : [],
     source: payload.source || 'ai-full',
     srtText,
-  });
+  };
+
+  let lastErr = null;
+  const maxAttempts = Math.max(1, Number(retries) + 1);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await callCloudPost(settings, requestBody);
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || '');
+      // Do not retry permanent token/permission errors
+      if (/密鑰|權限|Unauthorized|401|403/i.test(msg) || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1400 * attempt));
+    }
+  }
+  throw lastErr || new Error('雲端上傳失敗');
 }
 
 export async function listCloudSubtitles(settings) {

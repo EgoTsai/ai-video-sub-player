@@ -405,3 +405,18 @@ export async function idbDeleteSubtitle(mediaKey) {
     }
   });
 }
+
+export async function idbGetAllSubtitles() {
+  const db = await openSubDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
