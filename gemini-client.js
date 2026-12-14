@@ -1,12 +1,10 @@
 /**
- * gemini-client.js — Direct Browser REST Client for Google Gemini API
+ * gemini-client.js — Direct Browser REST Client for Google Gemini API (v3.0)
  *
  * - Primary surface: Interactions API (POST /v1/interactions, store: false)
- * - Supports YouTube URL native audio/video understanding with clipping
- *   (start_offset / end_offset + content_layers: ["audio"] for ~80% token savings)
- *   and automatic graceful fallback to low-FPS video or v1beta generateContent.
- * - Supports inline audio chunks (WAV / Ogg-Opus) for both local video pre-translation
- *   and real-time Chrome Tab Capture voice translation.
+ *   with automatic graceful fallback to v1beta generateContent.
+ * - Translates inline audio segments (WAV / Ogg-Opus) from local video/audio files
+ *   into timestamped Traditional Chinese subtitles with an automatic Chinese guard.
  * - Includes Official Nov/Dec 2026 Gemini Pricing & Cost Engine (aligned with personal-translator-pwa).
  */
 
@@ -249,20 +247,6 @@ const SUBTITLE_SEGMENT_SCHEMA = {
   required: ['detected_language', 'cues'],
 };
 
-function guessMediaInputFromUrl(url) {
-  const path = String(url || '').split(/[?#]/)[0].toLowerCase();
-  if (path.endsWith('.mp3')) return { type: 'audio', mime_type: 'audio/mp3' };
-  if (path.endsWith('.m4a')) return { type: 'audio', mime_type: 'audio/m4a' };
-  if (path.endsWith('.wav')) return { type: 'audio', mime_type: 'audio/wav' };
-  if (path.endsWith('.ogg') || path.endsWith('.oga')) return { type: 'audio', mime_type: 'audio/ogg' };
-  if (path.endsWith('.flac')) return { type: 'audio', mime_type: 'audio/flac' };
-  if (path.endsWith('.aac')) return { type: 'audio', mime_type: 'audio/aac' };
-  if (path.endsWith('.webm')) return { type: 'video', mime_type: 'video/webm' };
-  if (path.endsWith('.mov')) return { type: 'video', mime_type: 'video/quicktime' };
-  if (path.endsWith('.avi')) return { type: 'video', mime_type: 'video/avi' };
-  return { type: 'video', mime_type: 'video/mp4' };
-}
-
 function extractInteractionsText(data) {
   if (!data || typeof data !== 'object') return '';
   if (typeof data.output_text === 'string' && data.output_text) return data.output_text;
@@ -499,144 +483,7 @@ async function postGenerateContentFallback({ apiKey, model, parts, schema, signa
 }
 
 // ============================================================================
-// 1. YouTube Segment Pre-Translation (Interactions API + Auto-Fallback)
-// ============================================================================
-
-export async function translateYouTubeSegment({
-  apiKey,
-  model = 'gemini-3.5-flash-lite',
-  youtubeUrl,
-  startSec = 0,
-  endSec = 120,
-  targetLang = 'zh-TW',
-  glossary = '',
-  previousContext = '',
-  signal,
-}) {
-  if (!apiKey || !apiKey.trim()) throw new Error('請先在右上角 ⚙️ 設定 Gemini API Key');
-  if (!isValidModelId(model)) throw new Error('無效的 Gemini 模型設定');
-
-  const durationSec = Math.max(10, endSec - startSec);
-  const prompt = buildSubtitlePrompt({ durationSec, targetLang, glossary, previousContext });
-
-  // Attempt 1: Interactions API v1 with content_layers: ["audio"] (maximum token savings)
-  // Attempt 2: Interactions API v1 with low-FPS static clipping (fps: 0.25)
-  // Attempt 3: generateContent v1beta with fileData + videoMetadata
-  let responseData = null;
-
-  const makeInteractionsBody = (processing) => ({
-    model,
-    store: false,
-    input: [
-      {
-        type: 'video',
-        uri: youtubeUrl,
-        processing,
-      },
-      { type: 'text', text: prompt },
-    ],
-    generation_config: {
-      thinking_level: getFastThinkingLevel(model),
-    },
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: SUBTITLE_SEGMENT_SCHEMA,
-    },
-  });
-
-  try {
-    responseData = await postInteractions({
-      apiKey,
-      body: makeInteractionsBody({
-        type: 'static',
-        start_offset: `${Math.floor(startSec)}s`,
-        end_offset: `${Math.ceil(endSec)}s`,
-        content_layers: ['audio'],
-      }),
-      signal,
-    });
-  } catch (err1) {
-    if (err1.name === 'AbortError') throw err1;
-    // Check if start_offset is past the end of the YouTube video -> cleanly stop pre-translation!
-    if (err1.status === 400 && /offset|duration|exceed|past|out of range|beyond/i.test(err1.message)) {
-      return { endOfVideo: true, detectedLanguage: '', cues: [] };
-    }
-    if (err1.status === 401 || err1.status === 403 || err1.status === 429) {
-      throw err1;
-    }
-
-    // Retry Attempt 2: Interactions API without content_layers (fps: 0.25)
-    try {
-      responseData = await postInteractions({
-        apiKey,
-        body: makeInteractionsBody({
-          type: 'static',
-          start_offset: `${Math.floor(startSec)}s`,
-          end_offset: `${Math.ceil(endSec)}s`,
-          fps: 0.25,
-        }),
-        signal,
-      });
-    } catch (err2) {
-      if (err2.name === 'AbortError') throw err2;
-      if (err2.status === 400 && /offset|duration|exceed|past|out of range|beyond/i.test(err2.message)) {
-        return { endOfVideo: true, detectedLanguage: '', cues: [] };
-      }
-      if (err2.status === 401 || err2.status === 403 || err2.status === 429) {
-        throw err2;
-      }
-
-      // Retry Attempt 3: generateContent v1beta fallback
-      try {
-        responseData = await postGenerateContentFallback({
-          apiKey,
-          model,
-          parts: [
-            {
-              fileData: { fileUri: youtubeUrl, mimeType: 'video/mp4' },
-              videoMetadata: {
-                startOffset: `${Math.floor(startSec)}s`,
-                endOffset: `${Math.ceil(endSec)}s`,
-                fps: 0.25,
-              },
-            },
-            { text: prompt },
-          ],
-          schema: SUBTITLE_SEGMENT_SCHEMA,
-          signal,
-        });
-      } catch (err3) {
-        if (err3.name === 'AbortError') throw err3;
-        if (err3.status === 400 && /offset|duration|exceed|past|out of range|beyond/i.test(err3.message)) {
-          return { endOfVideo: true, detectedLanguage: '', cues: [] };
-        }
-        throw err3;
-      }
-    }
-  }
-
-  reportUsage(model, responseData.usage || responseData.usageMetadata);
-
-  const rawText = extractInteractionsText(responseData);
-  const parsed = parseJsonSafely(rawText);
-  if (!parsed) {
-    throw new Error('AI 回傳字幕格式解析失敗，請重試本段');
-  }
-
-  let cues = normalizeSegmentCues(parsed.cues, startSec, endSec);
-  if (cuesNeedChineseTranslation(cues)) {
-    cues = await translateCuesBatchToChinese({ apiKey, model, cues, targetLang, glossary });
-  }
-  return {
-    endOfVideo: false,
-    detectedLanguage: String(parsed.detected_language || '').trim().toLowerCase(),
-    cues,
-  };
-}
-
-// ============================================================================
-// 2. Local Video / Audio Chunk Pre-Translation (Timestamped Cues)
+// 1. Local Video / Audio Chunk Pre-Translation (Timestamped Cues)
 // ============================================================================
 
 export async function translateAudioSegmentWithTimestamps({
@@ -711,82 +558,7 @@ export async function translateAudioSegmentWithTimestamps({
 }
 
 // ============================================================================
-// 3. Direct Public HTTPS Media URL Background Subtitle Generator (Zero Playback!)
-// ============================================================================
-
-export async function translateDirectMediaUrl({
-  apiKey,
-  model = 'gemini-3.5-flash-lite',
-  mediaUrl,
-  durationSec = 0,
-  targetLang = 'zh-TW',
-  glossary = '',
-  signal,
-}) {
-  if (!apiKey || !apiKey.trim()) throw new Error('請先在右上角 ⚙️ 設定 Gemini API Key');
-  if (!isValidModelId(model)) throw new Error('無效的 Gemini 模型設定');
-
-  const mediaSpec = guessMediaInputFromUrl(mediaUrl);
-  const langCfg = TARGET_LANGUAGES[normalizeChineseTargetLang(targetLang)];
-  const glossaryLine = formatGlossaryInstruction(glossary);
-  const durHint = durationSec > 0 ? `本影音總長度約 ${Number(durationSec).toFixed(1)} 秒。` : '';
-
-  const prompt = [
-    `你是專業影視雙語字幕翻譯師。${durHint}請自動偵測這段影音中的任何語言，為整段影音產生完整、精準時間軸的中文字幕。`,
-    `規則：`,
-    `1. start 與 end 以秒數計算（從 0.0 秒開始），嚴格貼合實際人聲開始與結束的時間；單句約 1.2～4.5 秒、每句譯文不超過 26 個中文字。`,
-    `2. 無論說話語言是日文、英文、韓文、粵語、泰文、法文、德文、西班牙文或任何其他語言，translation 欄位一律強制翻譯成${langCfg.instruction}！絕對禁止輸出外文原文。`,
-    `3. original 欄位保留該句原語逐字稿。`,
-    `4. 忽略純背景音樂與雜音；若無人聲，回傳 cues: []。`,
-    glossaryLine,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const responseData = await postInteractions({
-    apiKey,
-    body: {
-      model,
-      store: false,
-      input: [
-        { type: mediaSpec.type, uri: mediaUrl, mime_type: mediaSpec.mime_type },
-        { type: 'text', text: prompt },
-      ],
-      generation_config: { thinking_level: getFastThinkingLevel(model) },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: SUBTITLE_SEGMENT_SCHEMA,
-      },
-    },
-    signal,
-  });
-
-  reportUsage(model, responseData.usage || responseData.usageMetadata);
-  const parsed = parseJsonSafely(extractInteractionsText(responseData));
-  if (!parsed) throw new Error('直連網址字幕解析失敗');
-
-  const rawList = Array.isArray(parsed.cues) ? parsed.cues : [];
-  const inferredEnd =
-    durationSec > 0
-      ? durationSec
-      : Math.max(
-          30,
-          ...rawList.map((c) => parseTimestampToSeconds(c?.end ?? c?.start) || 0)
-        ) + 5;
-  let cues = normalizeSegmentCues(rawList, 0, inferredEnd);
-  if (cuesNeedChineseTranslation(cues)) {
-    cues = await translateCuesBatchToChinese({ apiKey, model, cues, targetLang, glossary });
-  }
-  return {
-    detectedLanguage: String(parsed.detected_language || '').trim().toLowerCase(),
-    cues,
-    inferredDuration: cues.length > 0 ? cues[cues.length - 1].end : durationSec,
-  };
-}
-
-// ============================================================================
-// 4. Fast Text-to-Chinese Rescue & Imported Foreign SRT Auto-Translator
+// 2. Chinese Post-Translation Guard
 // ============================================================================
 
 export async function translateTextToChineseFast({
